@@ -164,8 +164,8 @@ voice, updates and pasting a screenshot.
 
 - **Keys.** In `Claude Fleet.app` (below) `⌘` stands in for the F and Alt
   keys: `⌘1`-`⌘9` = `F1`-`F9`, `⌘Esc` = `F10` (leave focus), `⌘N` = `F11`,
-  `⌘/` = `F12`, `⌘G` / `⌘⇧G` / `⌘E` / `⌘⇧V` = `Alt+G` / `Alt+Shift+G` /
-  `Alt+E` / `Alt+Shift+V`. The app's terminal profile sends exactly what those
+  `⌘/` = `F12`, `⌘G` / `⌘E` / `⌘⇧V` = `Alt+G` / `Alt+E` / `Alt+H` (voice).
+  The app's terminal profile sends exactly what those
   keys send, so nothing changes on Windows. In any other terminal the F keys
   need `fn`, and Alt needs Option set to send Meta/Esc+.
 - **As an app.** `claude-fleet install-app` puts `Claude Fleet.app` in
@@ -177,7 +177,7 @@ voice, updates and pasting a screenshot.
   left Option as Alt while the right one still types `ą`, `ę`; Ghostty gets
   the same through `--keybind` and `--macos-option-as-alt=left`. Terminal.app
   cannot map `⌘`, so there the F keys and Alt are what work. The app keeps
-  its own copy of the binary, which `i` updates. The first start asks to let
+  its own copy of the binary, which `r` updates. The first start asks to let
   Claude Fleet control the terminal.
 - **Downloaded binary.** A file from the browser is quarantined:
   `chmod +x claude-fleet-macos-arm64 && xattr -d com.apple.quarantine claude-fleet-macos-arm64`.
@@ -221,34 +221,57 @@ transcript instead.
 
 ## Shortcuts
 
-**Navigation** (left pane focused)
+**List** (left pane focused): one letter, one action
 
 | key | action |
 |---|---|
-| `↑` `↓` / `j` `k` | select a session |
-| `Enter` / `Tab` | enter the session |
+| `↑` `↓` | select a session |
+| `Enter` | enter the session |
 | `n` | new session |
 | `s` | a command shell (see below) |
 | `e` | the editor: a file tree and open files (see below) |
-| `R` | resume an old conversation (see below) |
-| `U` | refresh the account limits now (see below) |
-| `a` | switch Claude accounts (see "Accounts") |
+| `g` | the git panel; `g` on it hides it again (see below) |
+| `w` | grid: every session on the pane (see below) |
+| `0` | write to all: what is typed goes to every Claude session |
+| `a` | switch Claude accounts (see "Accounts"); `r` there refreshes the limits |
+| `c` | continue an old conversation (see below) |
 | `u` | understand project (see below) |
-| `r` | restart into a new build (see below) |
-| `i` | install a newer release from GitHub (see below) |
-| `x` | kill the selected session (with a confirmation) |
-| `w` | close a finished session's card right away |
-| `g` | browse the git panel (see below) |
-| `G` | show or hide the git panel (hidden at start) |
+| `x` | kill the selected session (with a confirmation); close a finished one |
+| `j` | put the selected session in a group (see BIG BROTHER) |
+| `k` | start a BIG BROTHER over a group or every session |
+| `i` | the reports the Big Brothers filed |
+| `h` | voice on or off (see below) |
+| `r` | restart into a new build, or install a newer release (see below) |
 | `[` / `]` | sidebar narrower / wider |
 | `{` / `}` | git panel narrower / wider |
-| `b` | switch the selected session's repository to another branch |
-| `t` | put the selected session in a group (see BIG BROTHER) |
-| `B` | start a BIG BROTHER over a group or every session |
-| `A` | the reports the Big Brothers filed |
-| `v` | voice on or off (see below); `Alt+Shift+V` works from anywhere |
 | `?` | help |
 | `q` | quit |
+
+**Anywhere**: `Alt` and a list letter does the same thing from inside a
+session, the git panel or the editor — `Alt+N` a new session, `Alt+W` the
+grid, `Alt+G` git, `Alt+X` kill. `q` is left out. The letters stay clear of
+the ones Claude Code takes with `Alt` itself (`b` `d` `f` `m` `o` `p` `t`
+`v` `y`).
+
+## Grid
+
+`w` (`Alt+W` from a session) puts every session on the pane at once, a tile
+each, every one of them live: each PTY is resized to its tile. `F1`..`F9` or a
+click puts the keyboard in a tile; the wheel scrolls the tile under the
+pointer. `w` again goes back to the selected session alone.
+
+`0` (`Alt+0`) turns on **write to all**: every key and every paste goes to
+all live Claude sessions at once (shells are left out), and their tiles say
+`ALL`. `0` again goes back to one.
+
+A BIG BROTHER — the session that runs the others — gets the big tile on the
+left, at full height, inside a double border; the sessions it watches share
+the rest.
+
+The desktop app has the same view: `Alt+W` or **Grid** in the sidebar, a
+message box under every conversation, **Write to all** (`Alt+0`) under the
+tiles. There the big tile goes to the session that has started agents, or to
+whichever one you pick with the button on its tile.
 
 ## Shell
 
@@ -278,7 +301,7 @@ a change gets a `•`, an open file is underlined and an unsaved one marked `●
 
 | in the tree | does |
 |---|---|
-| `↑` `↓` / `j` `k` | move |
+| `↑` `↓` | move |
 | `enter` | open the file, or open/close the folder |
 | `→` / `←` | open a folder / close it, or climb to the one above |
 | `a` | a new file where the cursor is; a name ending in `/` makes a folder |
@@ -335,7 +358,7 @@ status` and `git log` every two seconds with `GIT_OPTIONAL_LOCKS=0`, so it
 never holds the index lock a session wants for its own commit. It steps
 aside on its own when the terminal is too narrow to keep the pane usable.
 
-`b` (in the list or on the panel) opens the branches of that repository,
+`b` on the panel opens the branches of that repository,
 local ones first, then remote ones nobody has checked out yet, newest first.
 Typing filters the list; `enter` runs `git switch`. A remote branch gets a
 local one tracking it, and a name that matches no branch is offered as a new
@@ -356,13 +379,13 @@ buttons **Commit**, **Push**, **Pull**, **Generate** and the model Generate uses
 |---|---|
 | `c` | type the commit message (clicking the box, or `↑` off the top of the list, does the same) |
 | `m` | have a model write the message from the diff |
-| `M` | move Generate on to the next model: haiku, sonnet, opus |
+| `o` | move Generate on to the next model: haiku, sonnet, opus |
 | `p` | push; a branch without an upstream is pushed to `origin` with `-u` |
-| `P` | pull: `git pull --rebase --autostash` — the upstream's new commits go under the local ones, uncommitted changes are stashed around it |
+| `l` | pull: `git pull --rebase --autostash` — the upstream's new commits go under the local ones, uncommitted changes are stashed around it |
 | `f` | `git fetch --prune`, so `↓` counts what the remote has now |
 
 A push the remote rejects because it has new commits does not stop there: the
-panel pulls them in (as `P` does) and pushes again. Only a pull that stops on
+panel pulls them in (as `l` does) and pushes again. Only a pull that stops on
 conflicting files fails the push; that rebase is aborted, so the tree is left
 as it was, and the dialog below offers Claude to sort it out.
 
@@ -385,7 +408,7 @@ button says `writing + committing…` meanwhile.
 Generate runs `claude -p` with tools off on the diff. It starts that child
 lean — no MCP servers, skills, plugins, hooks or settings files — since most
 of the wait used to be the child starting up. The model is `claude-haiku-4-5`
-unless `[commit] model` in the config says otherwise; a model picked with `M`
+unless `[commit] model` in the config says otherwise; a model picked with `o`
 is kept in `~/.claude/fleet-commit-model` and stands over the config's. It
 takes a few seconds and the button says so meanwhile.
 
@@ -407,7 +430,7 @@ registry carries a `waitingFor` field with it (`dialog open`, `input needed`,
 `--list` prints it in brackets after the status.
 
 A finished session's card disappears by itself **a minute after the process
-exits** — until then the list counts down with `gone in 42s`. `w` closes it
+exits** — until then the list counts down with `gone in 42s`. `x` closes it
 sooner.
 
 **Focus** (keys go to Claude)
@@ -415,9 +438,7 @@ sooner.
 | key | action |
 |---|---|
 | **`F10`** | **leave focus** |
-| `Alt+G` | straight to the git panel; `Alt+G` there comes back into the session |
-| `Alt+E` | the editor on the pane; `Alt+E` there gives the pane back to the session |
-| `Alt+Shift+G` | show or hide the git panel |
+| `Alt` + a list letter | what that letter does on the list (`Alt+G` git, `Alt+E` editor, `Alt+W` grid, …) |
 | `←` at the start of the input | leave focus too — the arrow has nowhere left to go in the box |
 | `→` at the end of the input | go to the git panel — the same move, the other way |
 | `Ctrl+V` / `Alt+V` with an image on the clipboard | attach it (see "Pasting") |
@@ -534,27 +555,9 @@ of a pane that is eating input.
 
 ## understand project
 
-`u` puts the text `understand project` into the prompt of the selected or a new
-session — **without pressing enter**. The text lands in the box; adding details
-and sending it stays with the human.
-
-The chord works in both directions, because that is how people reach for it:
-
-| sequence | effect |
-|---|---|
-| `u` `F1`..`F9` | that session; a free slot = a new session and the prompt right away |
-| `u` `u` | new session in the first free slot, no directory dialog |
-| `u` `n` | new session with the directory dialog |
-| `u` `enter` | the selected session |
-| `F1`..`F9`, then `u` | the same thing, the other way round |
-
-Once `u` is armed, **every** key is an answer: it either names a target or
-cancels the chord. An accidental press therefore starts no session and kills
-nobody.
-
-The reverse order runs on a time window: for 2 seconds after entering a
-session, a lone `u` is the chord rather than a letter. Lone — a `u` that starts
-a word arrives in a burst with the other letters and goes to Claude as usual.
+`u` (`Alt+U` from inside a session) puts the text `understand project` into
+the prompt of the selected session — **without pressing enter**. The text
+lands in the box; adding details and sending it stays with the human.
 
 A session spawned a moment ago has no prompt box yet and loses anything typed
 into it, so the text waits in the session and goes in when `❯` appears on
@@ -569,18 +572,18 @@ what they do, reads their screens and transcripts, and reports what looks
 wrong. When you tell it to, it also acts on them — types a message, answers a
 prompt, runs `/clear`, kills one, starts a new one.
 
-**Groups** decide what it watches. `t` then a letter puts the selected session
-in that group (`t` `-` takes it out); the card shows it as `[a]`. `B` then a
-letter starts a Big Brother over that group, `B` `*` over every session, and
-`B` `enter` over the selected session's group (or all, when it has none). One
-Big Brother per scope: `B` on a scope already watched jumps to its pane.
+**Groups** decide what it watches. `j` then a letter puts the selected session
+in that group (`j` `-` takes it out); the card shows it as `[a]`. `k` then a
+letter starts a Big Brother over that group, `k` `*` over every session, and
+`k` `enter` over the selected session's group (or all, when it has none). One
+Big Brother per scope: `k` on a scope already watched jumps to its pane.
 
 Its card is marked `@` and says what it watches. It is an ordinary session in
 every other way — talk to it in its pane ("what is everyone doing?", "clear
 api when it is done", "kill anything that force-pushes").
 
 What it finds comes back as a **report**: on the status line at once, in the
-sidebar as `@ 3 new reports`, and in the list `A` opens. `warn` and `alarm`
+sidebar as `@ 3 new reports`, and in the list `i` opens. `warn` and `alarm`
 ring the terminal bell.
 
 ### How it reaches the fleet
@@ -632,7 +635,7 @@ back with its conversation, a new token, and goes on watching.
 
 ## Voice
 
-`v` in the list, or `Alt+Shift+V` from anywhere, turns voice on. The fleet then
+`h` in the list, or `Alt+H` from anywhere, turns voice on. The fleet then
 listens all the time: what you say is typed into the selected session and sent,
 and what Claude writes back is read out, sentence by sentence as it arrives.
 Starting to talk cuts the voice off mid-word, and it stays quiet while you
@@ -742,7 +745,7 @@ crash does not leave the model sitting in GPU memory.
 
 ## Resuming conversations
 
-`R` in the list opens the transcripts from `~/.claude/projects` — the twenty
+`c` in the list opens the transcripts from `~/.claude/projects` — the twenty
 most recent conversations, newest first:
 
 ```
@@ -854,7 +857,7 @@ Code for fresh limit numbers once and report what happened), `--raw <prog> [args
 bytes from any program under a PTY), `--mouse` (whether this terminal hands
 wheel events to the application at all), `--usage` (account limits as the
 sidebar reads them), `--accounts` (the saved accounts, as the switcher lists
-them, no tokens printed), `--history` (conversations to resume, as the `R` list
+them, no tokens printed), `--history` (conversations to resume, as the `c` list
 reads them), `--repos` (repositories the remote form offers).
 
 `--raw` answers DSR itself — otherwise the child stalls at startup and the
@@ -887,9 +890,8 @@ On the `x86_64-pc-windows-gnu` toolchain, see "Build environment" below.
 ## Updates
 
 A fleet started from a downloaded `claude-fleet.exe` asks the GitHub API for
-the latest release at startup and every five minutes after; `i` asks at once when
-nothing newer is known yet. When there is a newer
-one the sidebar shows `^ v0.2.0 available`, and `i` downloads it, puts it in
+the latest release at startup and every five minutes after. When there is a newer
+one the sidebar shows `^ v0.2.0 available`, and `r` downloads it, puts it in
 place of the exe the fleet was started from and asks for the usual restart —
 sessions come back with their conversations. The exe that was running is moved
 aside as `claude-fleet.old-<ms>.exe` (a running file cannot be overwritten on
@@ -972,8 +974,8 @@ Two clocks decide when to ask:
 | nothing here has run since then | 30 minutes |
 
 Nothing running means nothing of ours spending, and the long clock is there only
-because usage can move elsewhere — another machine, claude.ai. `U` asks straight
-away.
+because usage can move elsewhere — another machine, claude.ai. `r` in the account list (`a`)
+asks straight away.
 
 While the hidden session is alive the footer heading says `refreshing`, and that
 session is kept off the list: it registers itself like any other, and showing it
@@ -1033,7 +1035,8 @@ last seen for it, so the one with room left is easy to spot:
 | `s` | sign in as it for new sessions only; the running ones stay on the old account until they are restarted |
 | `n` | add an account: a new session opens with `/login` typed in |
 | `d` | forget the account under the cursor (twice, to be sure) |
-| `esc` / `a` | close |
+| `r` | refresh the limits now |
+| `esc` | close |
 
 A `0%` with its label lit means that window has reset since the numbers were
 read. Enter with sessions in the middle of a turn asks again first, since

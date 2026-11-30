@@ -112,9 +112,8 @@ const CMD_KEYS: &[(char, bool, &str)] = &[
     ('n', false, "[23~"),
     ('/', false, "[24~"),
     ('g', false, "g"),
-    ('g', true, "G"),
     ('e', false, "e"),
-    ('v', true, "V"),
+    ('v', true, "h"),
 ];
 
 const ITERM: &str = r#"on run argv

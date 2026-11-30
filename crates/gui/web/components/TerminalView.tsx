@@ -85,8 +85,15 @@ export function keepTerminals(ids: Set<string>) {
 }
 
 /// Claude Code's own screen, through a pseudoterminal on the Rust side.
-export function TerminalView({ id }: { id: string }) {
+/// `focus` is whether it takes the keyboard: one of several on the grid does.
+export function TerminalView({ id, focus = true }: { id: string; focus?: boolean }) {
   const host = useRef<HTMLDivElement>(null);
+  const wanted = useRef(focus);
+  wanted.current = focus;
+
+  useEffect(() => {
+    if (focus) live.get(id)?.term.focus();
+  }, [id, focus]);
 
   useEffect(() => {
     const el = host.current;
@@ -106,7 +113,7 @@ export function TerminalView({ id }: { id: string }) {
     };
     sync();
     term.refresh(0, term.rows - 1);
-    term.focus();
+    if (wanted.current) term.focus();
     const ro = new ResizeObserver(sync);
     ro.observe(el);
     return () => {

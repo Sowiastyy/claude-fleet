@@ -157,9 +157,11 @@ impl Default for Labels {
 #[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Understand {
-    /// What the chord types into the prompt box.
+    /// What `u` types into the prompt box.
     pub prompt: String,
-    /// How long after landing in a session a lone `u` is still the chord.
+    /// From when `u` was a chord with a time window. Still read, so a config
+    /// file written back then is not rejected over it.
+    #[allow(dead_code)]
     pub window_ms: u64,
 }
 
@@ -465,14 +467,6 @@ pub fn understand_prompt() -> String {
         .unwrap_or_else(|_| Understand::default().prompt)
 }
 
-pub fn understand_window() -> Duration {
-    let ms = CURRENT
-        .read()
-        .map(|c| c.cfg.understand.window_ms)
-        .unwrap_or_else(|_| Understand::default().window_ms);
-    Duration::from_millis(ms)
-}
-
 pub fn check_updates() -> bool {
     CURRENT
         .read()
@@ -581,11 +575,8 @@ waiting  = "question"
 starting = "starting"
 
 [understand]
-# The text the `u` chord types into the prompt. Enter stays on your side.
+# The text `u` types into the prompt. Enter stays on your side.
 prompt    = "understand project"
-# For how many ms after landing in a session a lone `u` is still the chord
-# rather than a letter.
-window_ms = 2000
 
 [timings]
 # After how many seconds a finished session's card disappears.

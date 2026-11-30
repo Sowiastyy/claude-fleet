@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, CircleAlert, Cloud, ExternalLink, FileCode2, GitBranch, History, Plus, Settings as SettingsIcon, SquareTerminal, MessageSquare, Sun } from 'lucide-react';
+import { Check, CircleAlert, Cloud, ExternalLink, FileCode2, GitBranch, History, LayoutGrid, Plus, Settings as SettingsIcon, SquareTerminal, MessageSquare, Sun } from 'lucide-react';
 import {
   api,
   errorText,
@@ -25,6 +25,7 @@ import { AccountMenu } from './components/AccountMenu';
 import { Home, type StartOpts } from './components/Home';
 import { Conversation } from './components/Conversation';
 import { GitPanel } from './components/GitPanel';
+import { Grid, takesAll } from './components/Grid';
 import { keepTerminals } from './components/TerminalView';
 import type { Ask, Intent } from './components/Workbench';
 import { SettingsDialog } from './components/SettingsDialog';
@@ -64,6 +65,12 @@ export function App() {
   const [code, setCode] = useState<Record<string, boolean>>({});
   const [intent, setIntent] = useState<{ session: string; intent: Intent } | null>(null);
   const intentSeq = useRef(0);
+  // Every session on screen at once, and the one given the big tile by hand.
+  const [grid, setGrid] = useState(false);
+  const [gridMain, setGridMain] = useState<string | null>(null);
+  const allBox = useRef<HTMLTextAreaElement>(null);
+  // Sessions whose whole conversation has been read, not only what came since.
+  const loaded = useRef(new Set<string>());
 
   const active = sessions.find((s) => s.id === activeId) ?? null;
 
@@ -74,6 +81,7 @@ export function App() {
   }, []);
 
   const loadLog = useCallback(async (id: string) => {
+    loaded.current.add(id);
     const log = await api.log(id);
     setLogs((l) => ({ ...l, [id]: log }));
   }, []);
@@ -134,9 +142,37 @@ export function App() {
     [loadLog],
   );
 
+  /// Out of the grid, into one session.
+  const open = (id: string) => {
+    setGrid(false);
+    select(id);
+  };
+
   const goHome = () => {
+    setGrid(false);
     setActiveId(null);
     setAccountsOpen(false);
+  };
+
+  // The grid draws every conversation, so each is read once it shows.
+  const showGrid = grid && sessions.length > 0;
+  useEffect(() => {
+    if (!showGrid) return;
+    for (const s of sessions) if (!loaded.current.has(s.id)) void loadLog(s.id);
+  }, [showGrid, sessions, loadLog]);
+
+  /// One message to every Claude session: sent in a chat, typed and entered
+  /// in a terminal.
+  const sendAll = (text: string) => {
+    for (const s of sessions.filter(takesAll)) {
+      if (s.view === 'chat' && !s.cloud) api.send(s.id, text).catch((e) => notify(errorText(e), true));
+      else
+        api
+          .termWrite(s.id, text)
+          // Typed text and its Enter in one go read as a paste with a new line.
+          .then(() => window.setTimeout(() => void api.termWrite(s.id, '\r'), 300))
+          .catch((e) => notify(errorText(e), true));
+    }
   };
 
   const start = async (o: StartOpts) => {
@@ -296,6 +332,17 @@ export function App() {
         void openShell();
         return;
       }
+      if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && (e.code === 'KeyW' || e.code === 'Digit0')) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (!sessions.length) return;
+        if (e.code === 'KeyW') setGrid((g) => !g);
+        else {
+          setGrid(true);
+          window.setTimeout(() => allBox.current?.focus(), 0);
+        }
+        return;
+      }
       const m = /^F([1-9])$/.exec(e.key);
       if (m) {
         const i = Number(m[1]) - 1;
@@ -400,10 +447,13 @@ export function App() {
       label: sessionTitle(s),
       hint: i < 9 ? `F${i + 1}` : s.cwd,
       icon: <span className={`dot ${s.status}`} style={{ marginTop: 0 }} />,
-      run: () => select(s.id),
+      run: () => open(s.id),
     })),
     { id: 'new', group: 'Actions', label: 'New session', hint: `F${Math.min(sessions.length + 1, 9)}`, icon: <Plus size={15} />, run: goHome },
     { id: 'shell', group: 'Actions', label: 'New terminal', hint: 'Ctrl+Shift+`', icon: <SquareTerminal size={15} />, run: () => void openShell() },
+    ...(sessions.length
+      ? [{ id: 'grid', group: 'Actions', label: grid ? 'Close the grid' : 'Grid: every session', hint: 'Alt+W', icon: <LayoutGrid size={15} />, run: () => setGrid(!grid) }]
+      : []),
     ...(active
       ? [
           ...(active.cloud || active.shell
@@ -460,11 +510,11 @@ export function App() {
   const me = accounts?.accounts.find((a) => a.current);
   const firstName = (me?.name ?? '').split(/\s+/)[0] ?? '';
   const bg = backgroundUrl(settings.background, custom);
-  const dim = (active ? settings.chatDim : settings.newChatDim) / 100;
+  const dim = (active || showGrid ? settings.chatDim : settings.newChatDim) / 100;
 
   return (
     <div className="app">
-      <Titlebar title={active ? active.name : 'New session'} version={update?.current} />
+      <Titlebar title={showGrid ? 'All sessions' : active ? active.name : 'New session'} version={update?.current} />
       <div className="app-row">
       <Sidebar
         sessions={sessions}
@@ -472,7 +522,9 @@ export function App() {
         accounts={accounts}
         accountsOpen={accountsOpen}
         onHome={goHome}
-        onSelect={select}
+        onSelect={open}
+        grid={showGrid}
+        onGrid={() => setGrid(!grid)}
         onClose={close}
         onAccounts={() => setAccountsOpen(!accountsOpen)}
         update={update}
@@ -485,7 +537,22 @@ export function App() {
         {bg && <img className="bg-image" src={bg} alt="" aria-hidden />}
         <div className="bg-dim" style={{ opacity: dim }} aria-hidden />
         <div className="main-body">
-          {active ? (
+          {showGrid ? (
+            <Grid
+              sessions={sessions}
+              logs={logs}
+              activeId={activeId}
+              mainId={gridMain}
+              onMain={setGridMain}
+              onFocus={(id) => id !== activeId && select(id)}
+              onOpen={open}
+              onSend={(id, t) => api.send(id, t).catch((e) => notify(errorText(e), true))}
+              onSendAll={sendAll}
+              onStop={(id) => void api.interrupt(id)}
+              onAllow={(id, rule) => api.allow(id, rule).catch((e) => notify(errorText(e), true))}
+              allBox={allBox}
+            />
+          ) : active ? (
             <Conversation
               session={active}
               accounts={accounts}
@@ -534,7 +601,7 @@ export function App() {
           </div>
         )}
       </main>
-      {active && showGit && (
+      {active && showGit && !showGrid && (
         <GitPanel
           cwd={active.cwd}
           git={git}

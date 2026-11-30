@@ -290,6 +290,11 @@ export function Conversation(p: Props) {
 // What was typed but not sent, per session, kept while switching between them.
 const drafts = new Map<string, { text: string; images: Attachment[] }>();
 
+/// Leave text in a session's message box for when it next shows.
+export function stashDraft(id: string, text: string) {
+  drafts.set(id, { text, images: drafts.get(id)?.images ?? [] });
+}
+
 function ChatThread(p: Props) {
   const s = p.session;
   const items = useMemo(() => toItems(p.events), [p.events]);
@@ -500,7 +505,7 @@ function ChatThread(p: Props) {
 }
 
 /// The line under a turn in progress: how long, and what it is doing.
-function LiveStatus({ items }: { items: Item[] }) {
+export function LiveStatus({ items }: { items: Item[] }) {
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     const t = window.setInterval(() => setNow(Date.now()), 1000);
@@ -753,7 +758,7 @@ interface ItemProps {
   onReuse: (text: string) => void;
 }
 
-function BlockView({ block, live, ...rest }: ItemProps & { block: Block; live: boolean }) {
+export function BlockView({ block, live, ...rest }: ItemProps & { block: Block; live: boolean }) {
   if (block.kind === 'steps') return <Steps items={block.items} live={live} cwd={rest.cwd} />;
   return <ItemView item={block} live={live} {...rest} />;
 }

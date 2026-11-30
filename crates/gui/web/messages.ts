@@ -214,6 +214,24 @@ export function latestTodos(items: Item[]): Todo[] | null {
   return null;
 }
 
+/// The agents a session has started, and how many of them are still going:
+/// what makes it the one orchestrating.
+export function agentCalls(events: Event[]): { total: number; running: number } {
+  const open = new Set<string>();
+  let total = 0;
+  for (const e of events) {
+    const content = e.message?.content;
+    if (!Array.isArray(content)) continue;
+    for (const c of content) {
+      if (e.type === 'assistant' && c?.type === 'tool_use' && (c.name === 'Task' || c.name === 'Agent')) {
+        total += 1;
+        open.add(String(c.id));
+      } else if (e.type === 'user' && c?.type === 'tool_result') open.delete(String(c.tool_use_id));
+    }
+  }
+  return { total, running: open.size };
+}
+
 /// The call still running at the end of the thread, if any.
 export function runningTool(items: Item[]): ToolItem | null {
   for (let i = items.length - 1; i >= 0; i--) {

@@ -1,5 +1,5 @@
 import type { CSSProperties } from 'react';
-import { ArrowDownToLine, ChevronsUpDown, Cloud, LoaderCircle, Plus, RotateCw, Search, SquareTerminal, X } from 'lucide-react';
+import { ArrowDownToLine, ChevronsUpDown, Cloud, LayoutGrid, LoaderCircle, Plus, RotateCw, Search, SquareTerminal, X } from 'lucide-react';
 import type { Accounts, Limits, LimitWindow, Session, Status, UpdateState } from '../api';
 import { accountColor, accountInitial, accountOf, accountShort } from '../accounts';
 import { fmtDuration } from '../messages';
@@ -46,6 +46,9 @@ interface Props {
   onRestart: () => void;
   onPalette: () => void;
   onShell: () => void;
+  /// Every session on screen at once.
+  grid: boolean;
+  onGrid: () => void;
 }
 
 interface Group {
@@ -86,7 +89,7 @@ export function Sidebar(p: Props) {
       <button
         type="button"
         className={`session-btn ${several ? 'tinted' : ''}`}
-        aria-current={s.id === p.activeId}
+        aria-current={!p.grid && s.id === p.activeId}
         onClick={() => p.onSelect(s.id)}
       >
         <span className="stack" style={{ gap: 1 }}>
@@ -112,7 +115,7 @@ export function Sidebar(p: Props) {
     <aside className="sidebar">
 
       <nav className="nav" aria-label="Fleet">
-        <button type="button" className="nav-item" aria-current={p.activeId === null} onClick={p.onHome}>
+        <button type="button" className="nav-item" aria-current={!p.grid && p.activeId === null} onClick={p.onHome}>
           <Plus size={16} aria-hidden />
           <span style={{ flex: 1 }}>New session</span>
           {p.sessions.length < 9 && <kbd>F{p.sessions.length + 1}</kbd>}
@@ -121,6 +124,11 @@ export function Sidebar(p: Props) {
           <SquareTerminal size={16} aria-hidden />
           <span style={{ flex: 1 }}>New terminal</span>
           <kbd>Ctrl Shift `</kbd>
+        </button>
+        <button type="button" className="nav-item" aria-current={p.grid} disabled={!p.sessions.length} onClick={p.onGrid}>
+          <LayoutGrid size={16} aria-hidden />
+          <span style={{ flex: 1 }}>Grid</span>
+          <kbd>Alt W</kbd>
         </button>
         <button type="button" className="nav-item" onClick={p.onPalette}>
           <Search size={16} aria-hidden />

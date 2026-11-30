@@ -15,7 +15,7 @@ use ratatui::{
 use tui_term::widget::{Cursor, PseudoTerminal};
 
 use crate::{
-    app::{AccountHit, App, BranchRow, GitHit, GitJob, Mode, NewSessionForm, SpawnKind},
+    app::{AccountHit, App, BranchRow, GitHit, GitJob, Mode, NewSessionForm, SpawnKind, Tile},
     bigbrother::{Level, Scope},
     clawd, commitmsg, config, editor, git,
     gitview::{GitView, Row},
@@ -149,7 +149,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     } else if app.mode.on_git() && app.git_view.preview_open {
         draw_git_preview(f, app, pane);
     } else {
-        draw_pane(f, app, pane);
+        draw_panes(f, app, pane);
     }
     if let Some(git) = git {
         draw_git(f, app, git);
@@ -222,6 +222,124 @@ pub fn pane_inner_rect(area: Rect) -> Rect {
     Block::bordered().inner(area)
 }
 
+/// Where each session on the pane goes: the selected one over all of it, or
+/// on the grid, a tile each. The orchestrator, when there is one, takes the
+/// left side at full height and the rest share what is beside it.
+pub fn tiles(app: &App, area: Rect) -> Vec<Tile> {
+    let n = app.sessions.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if !app.grid {
+        return vec![Tile {
+            idx: app.selected.min(n - 1),
+            area,
+            main: false,
+        }];
+    }
+    let main = app.orchestrator();
+    let rest: Vec<usize> = (0..n).filter(|&i| Some(i) != main).collect();
+    let mut out = Vec::with_capacity(n);
+    let mut grid = area;
+    if let Some(idx) = main {
+        if rest.is_empty() {
+            return vec![Tile {
+                idx,
+                area,
+                main: true,
+            }];
+        }
+        // Wider than a lone tile beside it, and otherwise as wide as Claude
+        // Code's own layout wants, where the terminal has that to give.
+        let width = if rest.len() == 1 {
+            area.width * 3 / 5
+        } else {
+            (area.width * 2 / 5).max(80.min(area.width / 2))
+        };
+        out.push(Tile {
+            idx,
+            area: Rect { width, ..area },
+            main: true,
+        });
+        grid = Rect {
+            x: area.x + width,
+            width: area.width - width,
+            ..area
+        };
+    }
+    let (cols, rows) = grid_dims(rest.len(), grid.width, grid.height);
+    for (row, chunk) in rest.chunks(usize::from(cols)).enumerate() {
+        let (y, height) = share(grid.height, rows, row as u16);
+        // A last row short of tiles is shared out among the ones it has.
+        for (col, &idx) in chunk.iter().enumerate() {
+            let (x, width) = share(grid.width, chunk.len() as u16, col as u16);
+            out.push(Tile {
+                idx,
+                area: Rect {
+                    x: grid.x + x,
+                    y: grid.y + y,
+                    width,
+                    height,
+                },
+                main: false,
+            });
+        }
+    }
+    out
+}
+
+/// Columns and rows for `n` tiles in a `w` by `h` area: the split that leaves
+/// a tile the most room, a row counting for three columns since a session
+/// reads badly long before it runs out of height.
+fn grid_dims(n: usize, w: u16, h: u16) -> (u16, u16) {
+    let n = n.clamp(1, usize::from(u16::MAX)) as u16;
+    (1..=n)
+        .map(|cols| (cols, n.div_ceil(cols)))
+        .max_by_key(|&(cols, rows)| {
+            let (tw, th) = (u32::from(w / cols), u32::from(h / rows));
+            (tw.min(th * 3), std::cmp::Reverse(cols))
+        })
+        .unwrap_or((1, 1))
+}
+
+/// The `i`th of `parts` equal shares of `len`: where it starts and how long
+/// it is. The shares add up to `len` exactly.
+fn share(len: u16, parts: u16, i: u16) -> (u16, u16) {
+    let at = |i: u16| (u32::from(len) * u32::from(i) / u32::from(parts.max(1))) as u16;
+    (at(i), at(i + 1) - at(i))
+}
+
+/// What a session is doing, as its card and its tile both say it: a glyph,
+/// the colour, and the word.
+fn session_state(app: &App, idx: usize) -> (&'static str, Color, String) {
+    let Some(s) = app.sessions.get(idx) else {
+        return ("-", theme::muted(), String::new());
+    };
+    if !s.is_alive() {
+        // Finished cards expire on their own; show how long they have left.
+        let ttl = config::finished_ttl();
+        let left = s
+            .finished_for()
+            .map(|d| ttl.saturating_sub(d))
+            .unwrap_or(ttl);
+        return ("x", theme::dead(), fmt_countdown(left));
+    }
+    if s.shell {
+        // Never registers, so it has no busy or idle to tell.
+        return ("$", theme::muted(), "shell".to_string());
+    }
+    let labels = config::labels();
+    match app.entry_for(idx).map(|e| e.status.as_str()) {
+        Some("busy") => ("*", theme::busy(), labels.busy),
+        Some("idle") => ("o", theme::idle(), labels.idle),
+        // Stopped on a dialog or a permission prompt: nothing is
+        // running and nothing will, until someone answers it.
+        Some("waiting") => ("?", theme::ask(), labels.waiting),
+        // Spawned, but has not written its registry entry yet.
+        _ => ("-", theme::muted(), labels.starting),
+    }
+}
+
 fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
     // The list has the keyboard unless a session or the git panel took it.
     // Exactly one column is lit at a time, so it is plain where keys go.
@@ -230,29 +348,7 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
 
     for (i, s) in app.sessions.iter().enumerate() {
         let entry = app.entry_for(i);
-        let (glyph, glyph_color, state_text) = if !s.is_alive() {
-            // Finished cards expire on their own; show how long they have left.
-            let ttl = config::finished_ttl();
-            let left = s
-                .finished_for()
-                .map(|d| ttl.saturating_sub(d))
-                .unwrap_or(ttl);
-            ("x", theme::dead(), fmt_countdown(left))
-        } else if s.shell {
-            // Never registers, so it has no busy or idle to tell.
-            ("$", theme::muted(), "shell".to_string())
-        } else {
-            let labels = config::labels();
-            match entry.map(|e| e.status.as_str()) {
-                Some("busy") => ("*", theme::busy(), labels.busy),
-                Some("idle") => ("o", theme::idle(), labels.idle),
-                // Stopped on a dialog or a permission prompt: nothing is
-                // running and nothing will, until someone answers it.
-                Some("waiting") => ("?", theme::ask(), labels.waiting),
-                // Spawned, but has not written its registry entry yet.
-                _ => ("-", theme::muted(), labels.starting),
-            }
-        };
+        let (glyph, glyph_color, state_text) = session_state(app, i);
 
         // A Big Brother stands out from the sessions it watches.
         let (glyph, glyph_color) = if s.watch.is_some() && s.is_alive() {
@@ -359,7 +455,7 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
             Span::raw(" ".repeat(
                 usize::from(sidebar_width()).saturating_sub(3 + label.chars().count() + 3),
             )),
-            Span::styled("A", Style::default().fg(color)),
+            Span::styled("i", Style::default().fg(color)),
         ])));
     }
 
@@ -367,7 +463,7 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
         let (label, key) = if app.update_busy() {
             (format!("{} downloading", rel.tag), "")
         } else {
-            (format!("{} available", rel.tag), "i")
+            (format!("{} available", rel.tag), "r")
         };
         items.push(ListItem::new(Line::from(vec![
             Span::styled(" ^ ", Style::default().fg(theme::ask())),
@@ -406,7 +502,7 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
             Span::raw(" ".repeat(
                 usize::from(sidebar_width()).saturating_sub(3 + label.chars().count() + 3),
             )),
-            Span::styled("v", Style::default().fg(color)),
+            Span::styled("h", Style::default().fg(color)),
         ])));
     }
 
@@ -1094,46 +1190,109 @@ fn draw_empty_pane(f: &mut Frame, area: Rect) {
     }
 }
 
-fn draw_pane(f: &mut Frame, app: &App, area: Rect) {
-    let focused = matches!(app.mode, Mode::Focus);
-
-    let Some(session) = app.selected_session() else {
+/// The sessions on the pane: the selected one, or all of them on the grid.
+fn draw_panes(f: &mut Frame, app: &App, area: Rect) {
+    let tiles = tiles(app, area);
+    if tiles.is_empty() {
         draw_empty_pane(f, area);
         return;
-    };
+    }
+    for tile in &tiles {
+        draw_session(f, app, tile);
+    }
+}
 
-    let mode_tag = if !session.is_alive() {
-        Span::styled(" FINISHED ", Style::default().fg(theme::dead()).bold())
-    } else if focused {
-        // Naming the way out in the title means it is on screen even when the
-        // status bar is showing a transient message.
+fn draw_session(f: &mut Frame, app: &App, tile: &Tile) {
+    let (idx, area) = (tile.idx, tile.area);
+    let Some(session) = app.sessions.get(idx) else {
+        return;
+    };
+    if area.width < 3 || area.height < 3 {
+        return;
+    }
+    let grid = app.grid;
+    let selected = idx == app.selected;
+    // Whether what is typed lands here: the selected session, or with
+    // write-to-all on, every one that takes it.
+    let focused = app.mode == Mode::Focus
+        && if app.broadcast {
+            app.receives(idx)
+        } else {
+            selected
+        };
+    // The session running the others is told apart on the grid, where it
+    // stands next to them.
+    let boss = session
+        .watch
+        .as_ref()
+        .filter(|w| grid && !w.companion);
+
+    let chip = |text: &'static str| {
         Span::styled(
-            if cfg!(target_os = "macos") {
-                " FOCUS — ⌘esc leaves "
-            } else {
-                " FOCUS — F10 leaves "
-            },
+            text,
             Style::default()
                 .bg(theme::accent())
                 .fg(theme::surface())
                 .add_modifier(Modifier::BOLD),
         )
+    };
+    let waiting = app.entry_for(idx).filter(|e| e.is_waiting());
+    let mode_tag = if !session.is_alive() {
+        Span::styled(" FINISHED ", Style::default().fg(theme::dead()).bold())
+    } else if focused && app.broadcast {
+        chip(" ALL ")
+    } else if focused && grid {
+        chip(" FOCUS ")
+    } else if focused {
+        // Naming the way out in the title means it is on screen even when the
+        // status bar is showing a transient message.
+        chip(if cfg!(target_os = "macos") {
+            " FOCUS — ⌘esc leaves "
+        } else {
+            " FOCUS — F10 leaves "
+        })
+    } else if grid {
+        Span::raw("")
     } else {
         Span::styled(" VIEW ONLY ", Style::default().fg(theme::muted()))
     };
 
-    let mut title = vec![
-        Span::styled(
-            format!(" {} ", session.label),
-            Style::default().fg(theme::text()).bold(),
-        ),
-        mode_tag,
-    ];
+    let mut title = Vec::new();
+    if grid && idx < 9 {
+        title.push(Span::styled(
+            format!(" F{}", idx + 1),
+            Style::default().fg(theme::faint()),
+        ));
+    }
+    if boss.is_some() {
+        title.push(Span::styled(" @", Style::default().fg(theme::accent())));
+    }
+    title.push(Span::styled(
+        format!(" {} ", session.label),
+        Style::default().fg(theme::text()).bold(),
+    ));
+    if let Some(w) = boss {
+        title.push(Span::styled(
+            match w.scope {
+                Scope::All => "watching all ".to_string(),
+                Scope::Group(g) => format!("watching [{g}] "),
+            },
+            Style::default().fg(theme::accent()),
+        ));
+    }
+    title.push(mode_tag);
+    // On the grid the title is where a session says what it is doing; the
+    // question below says it for one that waits.
+    if grid && session.is_alive() && waiting.is_none() {
+        let (_, color, word) = session_state(app, idx);
+        title.push(Span::styled(
+            format!(" {word} "),
+            Style::default().fg(color),
+        ));
+    }
     // A session stopped on a question is the one thing worth saying on the
     // frame: the pane shows the dialog, but the title says what it wants.
-    if let Some(entry) = app.entry_for(app.selected)
-        && entry.is_waiting()
-    {
+    if let Some(entry) = waiting {
         let what = if entry.waiting_for.is_empty() {
             " QUESTION ".to_string()
         } else {
@@ -1167,33 +1326,48 @@ fn draw_pane(f: &mut Frame, app: &App, area: Rect) {
         ));
     }
 
-    let border_color = if focused {
+    let border_color = if focused || boss.is_some() {
         theme::accent()
+    } else if grid && selected {
+        theme::muted()
     } else {
         theme::faint()
     };
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border_color))
-        .title(Line::from(title))
-        .title_bottom(Line::from(Span::styled(
-            format!(" {} ", shorten_path(&session.cwd, 44)),
+    let mut border_style = Style::default().fg(border_color);
+    if boss.is_some() && focused {
+        border_style = border_style.add_modifier(Modifier::BOLD);
+    }
+    let cwd_room = usize::from(area.width).saturating_sub(6).min(44);
+    let mut block = Block::bordered()
+        .border_type(if boss.is_some() {
+            BorderType::Double
+        } else {
+            BorderType::Rounded
+        })
+        .border_style(border_style)
+        .title(Line::from(title));
+    if cwd_room >= 8 {
+        block = block.title_bottom(Line::from(Span::styled(
+            format!(" {} ", shorten_path(&session.cwd, cwd_room)),
             Style::default().fg(theme::faint()),
-        )))
-        .title_bottom(
+        )));
+    }
+    if !grid {
+        block = block.title_bottom(
             Line::from(Span::styled(
                 format!(" {}x{} ", session.cols, session.rows),
                 Style::default().fg(theme::faint()),
             ))
             .right_aligned(),
         );
+    }
 
     let Ok(parser) = session.parser.read() else {
         return;
     };
     let screen = parser.screen();
 
-    // Only the pane taking keystrokes should show a cursor.
+    // Only a pane taking keystrokes should show a cursor.
     let cursor = Cursor::default()
         .visibility(focused && session.is_alive() && !screen.hide_cursor())
         .style(Style::default().fg(theme::accent()));
@@ -1201,7 +1375,7 @@ fn draw_pane(f: &mut Frame, app: &App, area: Rect) {
     let term = PseudoTerminal::new(screen).block(block).cursor(cursor);
     f.render_widget(term, area);
 
-    if let Some(sel) = app.selection.filter(|s| s.session == app.selected) {
+    if let Some(sel) = app.selection.filter(|s| s.session == idx) {
         let inner = pane_inner_rect(area);
         let marked = Style::default().add_modifier(Modifier::REVERSED);
         for row in 0..inner.height {
@@ -1263,7 +1437,7 @@ fn draw_git(f: &mut Frame, app: &mut App, area: Rect) {
     } else if on_git {
         " enter commits · esc back "
     } else {
-        " g browse · G hide "
+        " g browse "
     };
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -2734,60 +2908,32 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         return;
     }
 
+    // The handful of keys a mode turns on; the rest are in the help.
+    let mac = cfg!(target_os = "macos");
     let hints: Vec<(&str, &str)> = match app.mode {
-        Mode::Nav if app.update_ready => vec![
-            ("r", "RESTART INTO THE NEW BUILD"),
-            ("up/dn", "select"),
-            ("enter", "focus"),
-            ("n", "new"),
-            ("u", "understand project"),
-            ("q", "quit"),
-        ],
-        Mode::Nav if app.release.is_some() && !app.update_busy() => vec![
-            ("i", "INSTALL THE NEW RELEASE"),
-            ("up/dn", "select"),
-            ("enter", "focus"),
-            ("n", "new"),
-            ("u", "understand project"),
-            ("?", "help"),
-            ("q", "quit"),
-        ],
-        Mode::Nav => vec![
-            ("up/dn", "select"),
-            ("enter", "focus"),
-            ("n", "new"),
-            ("a", "account"),
-            ("e", "editor"),
-            ("s", "shell"),
-            ("R", "resume a conversation"),
-            ("u", "understand project"),
-            ("g", "git"),
-            ("b", "branch"),
-            ("t", "group"),
-            ("B", "big brother"),
-            ("A", "reports"),
-            ("v", "voice"),
-            ("x", "kill"),
-            ("?", "help"),
-            ("q", "quit"),
-        ],
-        Mode::Focus if cfg!(target_os = "macos") => vec![
-            ("⌘esc", "LEAVE FOCUS"),
-            ("⌘g", "git"),
-            ("⌘e", "editor"),
-            ("⌘⇧v", "voice"),
-            ("⌘1-9", "session"),
-            ("⌘n", "new"),
-            ("⌘/", "help"),
-        ],
+        Mode::Nav => {
+            let mut v = vec![
+                ("up/dn", "select"),
+                ("enter", "focus"),
+                ("n", "new"),
+                ("w", if app.grid { "one" } else { "grid" }),
+                ("?", "help"),
+                ("q", "quit"),
+            ];
+            if app.update_ready {
+                v.insert(0, ("r", "RESTART INTO THE NEW BUILD"));
+            } else if app.release.is_some() && !app.update_busy() {
+                v.insert(0, ("r", "INSTALL THE NEW RELEASE"));
+            }
+            v
+        }
         Mode::Focus => vec![
-            ("F10", "LEAVE FOCUS"),
+            (if mac { "⌘esc" } else { "F10" }, "LEAVE FOCUS"),
+            (if mac { "⌘1-9" } else { "F1-F9" }, "session"),
+            ("alt+w", if app.grid { "one" } else { "grid" }),
+            ("alt+0", if app.broadcast { "write to one" } else { "write to all" }),
             ("alt+g", "git"),
-            ("alt+e", "editor"),
-            ("alt+shift+v", "voice"),
-            ("F1-F9", "session"),
-            ("F11", "new"),
-            ("F12", "help"),
+            (if mac { "⌘/" } else { "F12" }, "help"),
         ],
         Mode::NewSession => vec![
             ("enter", "start"),
@@ -2798,45 +2944,32 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             ("esc", "cancel"),
         ],
         Mode::Help => vec![("any key", "close")],
-        Mode::ConfirmKill => vec![("y", "yes"), ("n/esc", "no")],
-        Mode::ConfirmMkdir => vec![("y/enter", "create it"), ("n/esc", "back to the path")],
-        Mode::ConfirmRestart => vec![("y", "restart"), ("n/esc", "leave it")],
+        Mode::ConfirmKill => vec![("y", "yes"), ("esc", "no")],
+        Mode::ConfirmMkdir => vec![("y", "create it"), ("esc", "back to the path")],
+        Mode::ConfirmRestart => vec![("y", "restart"), ("esc", "leave it")],
         Mode::Accounts => vec![
             ("enter", "hotswap"),
             ("s", "switch, leave sessions"),
             ("n", "add"),
             ("d", "forget"),
+            ("r", "limits"),
             ("esc", "close"),
         ],
-        Mode::Resume => vec![
-            ("enter", "resume"),
-            ("up/dn", "pick a conversation"),
-            ("esc", "close"),
-        ],
+        Mode::Resume => vec![("enter", "resume"), ("up/dn", "pick"), ("esc", "close")],
         Mode::Git => vec![
-            ("esc", "back"),
-            ("alt+g", "back to the session"),
-            ("up/dn", "move"),
+            ("esc", "list"),
+            ("g", "hide"),
             ("enter", "show/fold"),
-            ("left", "close"),
-            ("pgup/pgdn", "scroll the preview"),
             ("c", "message"),
-            ("m", "generate it"),
-            ("M", "next model"),
             ("p", "push"),
-            ("P", "pull"),
-            ("f", "fetch"),
-            ("b", "switch branch"),
-            ("G", "hide the panel"),
+            ("l", "pull"),
         ],
         Mode::Commit => vec![
             ("enter", "commit"),
             ("shift+enter", "new line"),
             ("ctrl+g", "generate"),
-            ("ctrl+o", "next model"),
             ("ctrl+p", "push"),
-            ("ctrl+u", "clear"),
-            ("esc", "back to the list"),
+            ("esc", "back"),
         ],
         Mode::Branch => vec![
             ("type", "filter"),
@@ -2844,20 +2977,16 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             ("enter", "switch"),
             ("esc", "close"),
         ],
-        Mode::Tag => vec![
-            ("a-z", "put the session in that group"),
-            ("-", "no group"),
-            ("esc", "cancel"),
-        ],
+        Mode::Tag => vec![("a-z", "group"), ("-", "no group"), ("esc", "cancel")],
         Mode::BigBrother => vec![
             ("a-z", "watch that group"),
             ("*", "watch all"),
             ("enter", "the selected session's group"),
             ("esc", "cancel"),
         ],
-        Mode::Reports => vec![("up/dn", "scroll"), ("any key", "close")],
+        Mode::Reports => vec![("up/dn", "scroll"), ("esc", "close")],
         Mode::PushFailed => vec![
-            ("f/enter", "Claude fixes it"),
+            ("enter", "Claude fixes it"),
             ("r", "push again"),
             ("up/dn", "scroll"),
             ("esc", "close"),
@@ -2873,37 +3002,19 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         ],
         Mode::Ide if app.ide.editing && !app.ide.buffers.is_empty() => vec![
             ("ctrl+s", "save"),
-            ("ctrl+z/y", "undo/redo"),
             ("ctrl+f", "find"),
-            ("ctrl+h", "replace"),
-            ("ctrl+g", "line"),
             ("ctrl+p", "open"),
-            ("ctrl+/", "comment"),
-            ("ctrl+d", "duplicate"),
-            ("alt+up/dn", "move line"),
             ("ctrl+w", "close"),
-            ("alt+left/right", "tabs"),
             ("esc", "tree"),
             ("alt+e", "session"),
         ],
         Mode::Ide => vec![
             ("enter", "open"),
-            ("up/dn", "move"),
-            ("left/right", "fold"),
             ("a", "new"),
             ("r", "rename"),
             ("d", "delete"),
-            ("ctrl+p", "find a file"),
-            ("y", "copy path"),
             ("tab", "to the file"),
             ("esc", "leave"),
-        ],
-        Mode::Understand => vec![
-            ("F1-F9", "that session"),
-            ("u", "new session"),
-            ("n", "new, pick a directory"),
-            ("enter", "the selected one"),
-            ("esc", "cancel"),
         ],
     };
 
@@ -3416,73 +3527,85 @@ const MAC_KEYS: &[(&str, &str)] = &[
     ("⌘esc", "F10, leave focus"),
     ("⌘n", "F11, new session"),
     ("⌘/", "F12, this help"),
-    ("⌘g / ⌘⇧g", "alt+g / alt+shift+g"),
-    ("⌘e / ⌘⇧v", "alt+e / alt+shift+v"),
-    ("", "(other terminals: fn+F keys, option as meta)"),
+    ("⌘g / ⌘e", "alt+g / alt+e"),
+    ("⌘⇧v", "alt+h, voice"),
+    ("", "(other terminals: fn+F keys, option as alt)"),
     ("", ""),
 ];
 
 fn draw_help(f: &mut Frame) {
     let base: &[(&str, &str)] = &[
-        ("", "-- NAVIGATION --"),
-        ("up/down, j/k", "select a session"),
-        ("enter / tab", "enter the session (focus)"),
-        ("F1 .. F9", "jump to a session (always works)"),
-        ("", "the first free F starts a new session"),
+        ("", "-- LIST: one letter, one action --"),
+        ("up / down", "select a session"),
+        ("enter", "into the session (focus)"),
         ("n", "new session"),
-        ("s", "a command shell where the selected session works"),
-        ("", "(cmd.exe from %COMSPEC%, or $SHELL; not restored)"),
-        ("u", "understand project (see below)"),
-        ("x", "kill the selected session"),
-        ("w", "close a finished session's card now"),
-        ("", "(finished ones go by themselves after a minute)"),
-        ("r", "restart into a new build (when a newer exe exists)"),
-        (
-            "",
-            "(sessions come back with their conversations, --resume)",
-        ),
-        ("i", "install a newer release from GitHub, then restart"),
-        (
-            "",
-            "(checked every five minutes, or now when none is known)",
-        ),
-        ("R", "resume an old conversation (transcript list)"),
-        ("g", "browse the git panel (see below)"),
-        ("G", "show or hide the git panel (hidden at start)"),
-        ("b", "switch branch (type a new name to create one)"),
-        ("alt+g", "git panel from anywhere, again to go back"),
-        ("alt+shift+g", "show or hide the git panel from anywhere"),
-        ("click", "a card selects it, the pane focuses it,"),
-        ("", "the git panel browses it"),
-        ("drag a border", "resize the sidebar or the git panel"),
-        ("[ / ]", "sidebar narrower / wider"),
-        ("{ / }", "git panel narrower / wider"),
-        ("", "(the widths are kept for the next start)"),
-        ("U", "refresh the account limits now"),
-        ("", "(a hidden /usage session, no tokens)"),
-        ("a", "switch Claude account (click the top row too)"),
-        ("", "(enter hotswaps: sessions resume as the new one)"),
+        ("s", "command shell beside the selected session"),
+        ("e", "editor"),
+        ("g", "git panel; g on it hides it"),
+        ("w", "grid: every session on the pane"),
+        ("0", "write to all: typing goes to every Claude"),
+        ("a", "accounts"),
+        ("c", "continue an old conversation"),
+        ("u", "\"understand project\" into the prompt"),
+        ("x", "kill the session; close a finished one"),
+        ("j, then a-z", "group for the session (- = none)"),
+        ("k, then a-z", "BIG BROTHER over that group (* = all)"),
+        ("i", "reports the Big Brothers filed"),
+        ("h", "voice on or off"),
+        ("r", "restart into a new build / install a release"),
+        ("[ ]  { }", "sidebar / git panel narrower, wider"),
+        ("?", "this help"),
         ("q", "quit"),
         ("", ""),
-        ("", "-- FOCUS --"),
+        ("", "-- ANYWHERE --"),
+        ("alt + list letter", "the same, from a session, git or the editor"),
+        ("F1 .. F9", "that session; the first free F starts one"),
         ("F10", "LEAVE FOCUS"),
-        ("everything else", "goes to Claude, including Ctrl+anything"),
-        ("mouse wheel", "scroll the history"),
-        ("", ""),
-        ("", "-- ALWAYS WORKS --"),
-        ("F1 .. F9", "jump to a session"),
-        ("", "F on the first free slot = new session"),
-        ("", "(in the selected session's directory, no dialog)"),
         ("F11", "new session"),
         ("F12", "this help"),
         ("", ""),
-        ("", "-- VOICE (v, alt+shift+v anywhere) --"),
-        ("", "listens all the time; what you say goes to the"),
-        ("", "selected session, and its replies are read out"),
-        ("", "talking cuts the voice off (headphones advised)"),
-        ("", "and what you say stops Claude's turn for itself"),
-        ("", "the bottom line shows what it hears, as you talk"),
-        ("", "pips: you are heard, it is sent, Claude works"),
+        ("", "-- FOCUS --"),
+        ("everything else", "goes to Claude, including Ctrl+anything"),
+        ("ctrl+v / alt+v", "attach the image on the clipboard"),
+        ("wheel / drag", "scroll the history / copy text"),
+        ("click", "puts the keyboard where it lands"),
+        ("", ""),
+        ("", "-- GRID (w) --"),
+        ("", "a tile per session; a BIG BROTHER gets the big one"),
+        ("F1 .. F9 / click", "type into that tile"),
+        ("0 / alt+0", "type into all of them (ALL on the tiles)"),
+        ("wheel", "scrolls the tile under the pointer"),
+        ("", ""),
+        ("", "-- GIT PANEL (g) --"),
+        ("up / down", "move; the pane previews the diff or commit"),
+        ("enter", "open or close a commit or a section"),
+        ("right / left", "open / close (left at the top leaves)"),
+        ("pgup / pgdn", "scroll the preview"),
+        ("b", "switch branch (a new name starts one)"),
+        ("c", "commit message; enter commits"),
+        ("m / ctrl+g", "generate the message"),
+        ("o / ctrl+o", "next model for that"),
+        ("p / ctrl+p", "push"),
+        ("l", "pull"),
+        ("f", "fetch"),
+        ("esc", "back to the list"),
+        ("", ""),
+        ("", "-- EDITOR (e) --"),
+        ("tree: enter", "open a file or a folder (left/right fold)"),
+        ("tree: a / r / d", "new file (dir/ = folder), rename, delete"),
+        ("ctrl+s / ctrl+w", "save / close the tab"),
+        ("ctrl+z / ctrl+y", "undo / redo"),
+        ("ctrl+f", "find; enter next, shift+enter previous"),
+        ("ctrl+h / ctrl+r", "replace all"),
+        ("ctrl+g", "go to line"),
+        ("ctrl+p", "open a file by name"),
+        ("ctrl+c / x / v", "copy, cut, paste (the line if none selected)"),
+        ("ctrl+d / ctrl+k", "duplicate / delete the line"),
+        ("alt+up / alt+down", "move the line"),
+        ("ctrl+/", "comment the lines in or out"),
+        ("esc", "text -> tree -> back to the list"),
+        ("", ""),
+        ("", "-- VOICE (h) --"),
         ("\"stop\" / \"cisza\"", "stop talking"),
         ("\"przerwij\"", "stop Claude's turn, like Esc"),
         ("\"powtórz\"", "say the last reply again"),
@@ -3490,89 +3613,9 @@ fn draw_help(f: &mut Frame) {
         ("\"przełącz na X\"", "go to session X"),
         ("\"nowa sesja\"", "start a session"),
         ("\"wyłącz głos\"", "stop listening"),
-        ("\"włącz rozmówcę\"", "talk to a fast companion that hands"),
-        ("", "the work to the sessions (\"wyłącz rozmówcę\")"),
-        ("", "engines: claude-fleet voice setup / test"),
+        ("\"włącz rozmówcę\"", "a fast companion (\"wyłącz rozmówcę\")"),
         ("", ""),
-        ("", "-- LIVE CONFIG --"),
-        ("", "~/.claude/fleet.toml — colours, labels, timings"),
-        ("", "a save shows up at once, sessions live on"),
-        ("", ""),
-        ("", "-- UNDERSTAND PROJECT --"),
-        ("u", "arms it, then the target:"),
-        ("", "u F1..F9 = that session (free slot = a new one)"),
-        ("", "u u = new session, no directory dialog"),
-        ("", "u n = new session with the directory dialog"),
-        ("", "u enter = the selected session"),
-        ("F1..F9, then u", "the same thing, the other way round"),
-        ("", "(a lone u counts for 2 s after entering a session)"),
-        ("", "the text lands in the prompt, enter sends it"),
-        ("", ""),
-        ("", "-- GIT PANEL (g) --"),
-        ("", "the selected session's repository: branch, changes"),
-        ("", "with lines +added -removed, history with authors"),
-        ("up/down, j/k", "move; the pane previews the diff or commit"),
-        ("enter / space", "open or close a commit or a section"),
-        ("right / left", "open / close (left at the top leaves)"),
-        ("pgup/pgdn, J/K", "scroll the preview (the wheel works too)"),
-        ("", "\u{2022} = committed while the session ran"),
-        ("", "yellow hash = not pushed yet"),
-        ("b", "switch branch; a remote one is checked out"),
-        ("", "tracking it, a new name starts a branch at HEAD"),
-        ("c", "type the commit message (or click the box)"),
-        ("m / ctrl+g", "have claude-haiku-4-5 write the message"),
-        ("enter", "commit: the staged files, or all if none are"),
-        ("", "an empty message is written first, then committed"),
-        ("shift+enter", "a new line in the message"),
-        ("p / ctrl+p", "push; a branch without upstream gets origin"),
-        ("", "rejected as behind: pulls with rebase, pushes again"),
-        ("P", "pull: fetch, rebase onto upstream, autostash"),
-        ("f", "fetch, so the ↓ count is current"),
-        ("esc / g", "back to the list"),
-        ("", ""),
-        ("", "-- EDITOR (e, alt+e) --"),
-        ("", "a file tree and tabs of open files, in the pane;"),
-        ("", "the session's directory, git changes marked"),
-        ("tree: enter", "open a file or a folder (left/right fold)"),
-        (
-            "tree: a / r / d",
-            "new file (dir/ = folder), rename, delete",
-        ),
-        ("ctrl+s / ctrl+w", "save / close the tab"),
-        ("ctrl+z / ctrl+y", "undo / redo"),
-        ("ctrl+f", "find; enter next, shift+enter previous"),
-        ("ctrl+h / ctrl+r", "replace all"),
-        ("ctrl+g", "go to line"),
-        ("ctrl+p", "open a file by name"),
-        (
-            "ctrl+c / x / v",
-            "copy, cut, paste (the line if none selected)",
-        ),
-        ("ctrl+d / ctrl+k", "duplicate / delete the line"),
-        ("alt+up / alt+down", "move the line"),
-        ("ctrl+/", "comment the lines in or out"),
-        ("esc", "text -> tree -> back to the list"),
-        ("", "files changed on disk reload; unsaved edits stay"),
-        ("", ""),
-        ("", "-- BIG BROTHER --"),
-        (
-            "t, then a-z",
-            "put the selected session in a group (- = none)",
-        ),
-        ("B, then a-z", "start a BIG BROTHER over that group"),
-        (
-            "B, then *",
-            "... over every session (enter = selected's group)",
-        ),
-        ("", "a claude session that watches the others, reads"),
-        ("", "their screens and transcripts, and reports what"),
-        ("", "looks wrong; it can send, clear, kill and spawn"),
-        ("", "sessions in its scope when you tell it to"),
-        ("A", "the reports it filed (warn/alarm ring a bell)"),
-        ("", ""),
-        ("", "-- FOREIGN SESSIONS --"),
-        ("!", "started outside fleet, view only"),
-        ("", "their PTY belongs to another terminal"),
+        ("", "~/.claude/fleet.toml — colours, labels, timings; read live"),
     ];
 
     // Wide enough for the longest description next to its key column, so
@@ -4004,6 +4047,78 @@ mod tests {
         assert!(app.ide.areas.text.width > 0);
         assert!(!app.ide.areas.tabs.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_grid_splits_so_that_tiles_stay_wide() {
+        // Side by side while that leaves each a readable width.
+        assert_eq!(grid_dims(2, 164, 50), (2, 1));
+        assert_eq!(grid_dims(4, 164, 50), (2, 2));
+        assert_eq!(grid_dims(6, 164, 50), (3, 2));
+        // Beside an orchestrator there is half the room: stacked instead.
+        assert_eq!(grid_dims(2, 84, 50), (1, 2));
+        assert_eq!(grid_dims(1, 84, 50), (1, 1));
+    }
+
+    #[test]
+    fn the_grid_shows_every_session_and_the_orchestrator_biggest() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut app = App::new(std::env::temp_dir());
+        for _ in 0..4 {
+            app.spawn_shell().unwrap();
+        }
+        app.sessions[1].watch = Some(crate::bigbrother::Watch {
+            scope: Scope::All,
+            token: String::new(),
+            companion: false,
+        });
+        app.toggle_grid();
+
+        let area = Rect::new(36, 0, 164, 50);
+        let tiles = tiles(&app, area);
+        assert_eq!(tiles.len(), 4);
+        let main = tiles.iter().find(|t| t.main).unwrap();
+        assert_eq!(main.idx, 1);
+        let size = |t: &Tile| u32::from(t.area.width) * u32::from(t.area.height);
+        assert!(tiles.iter().all(|t| t.main || size(t) < size(main)));
+        // The pane is covered once: nothing overlaps, nothing is left over.
+        assert_eq!(tiles.iter().map(size).sum::<u32>(), 164 * 50);
+        for (i, a) in tiles.iter().enumerate() {
+            assert!(tiles[i + 1..].iter().all(|b| !a.area.intersects(b.area)));
+        }
+
+        let mut term = Terminal::new(TestBackend::new(200, 51)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = term.backend().buffer();
+        let screen: String = (0..buf.area.height)
+            .flat_map(|y| (0..buf.area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].symbol().to_string())
+            .collect();
+        for n in 1..=4 {
+            assert!(screen.contains(&format!(" F{n} ")), "F{n}");
+        }
+        // Its border is the double one, and nobody else's.
+        assert!(screen.contains('╔'));
+        assert_eq!(screen.matches('╔').count(), 1);
+        assert!(screen.contains("watching all"));
+
+        // Out of the grid, the pane is the selected session's alone.
+        app.toggle_grid();
+        assert_eq!(super::tiles(&app, area).len(), 1);
+    }
+
+    #[test]
+    fn shares_of_a_side_leave_no_gap_and_no_overlap() {
+        for parts in 1..=7u16 {
+            let mut at = 0;
+            for i in 0..parts {
+                let (start, len) = share(101, parts, i);
+                assert_eq!(start, at);
+                at += len;
+            }
+            assert_eq!(at, 101);
+        }
     }
 
     #[test]

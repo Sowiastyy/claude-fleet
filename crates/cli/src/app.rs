@@ -68,14 +68,8 @@ const USAGE_REFRESH_MIN: Duration = Duration::from_secs(6 * 60);
 const USAGE_REFRESH_MAX: Duration = Duration::from_secs(30 * 60);
 
 /// How long a finished session's card stays on the list before the fleet drops
-/// it by itself, and how long the `u` chord stays armed after landing in a
-/// session. Both are config, read fresh so an edit takes effect at once:
-/// `config::finished_ttl()` and `config::understand_window()`.
-///
-/// The chord reads both ways round — `u` first and then the target, or the
-/// target first and `u` right after — because both are how one reaches for it.
-/// The window is what makes the second order possible without stealing the
-/// key from someone who simply started typing.
+/// it by itself is config, read fresh so an edit takes effect at once:
+/// `config::finished_ttl()`.
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -89,8 +83,6 @@ pub enum Mode {
     Help,
     /// Confirming a kill of the selected session.
     ConfirmKill,
-    /// `u` is armed and waiting to be told which session to understand.
-    Understand,
     /// Confirming a restart into a new build, which costs the running sessions.
     ConfirmRestart,
     /// The typed path has no directory behind it; asking whether to create it.
@@ -103,9 +95,9 @@ pub enum Mode {
     Branch,
     /// Typing the commit message at the foot of the git panel.
     Commit,
-    /// `t` is armed: the next letter is the selected session's group.
+    /// `j` is armed: the next letter is the selected session's group.
     Tag,
-    /// `B` is armed: the next key says what the new Big Brother watches.
+    /// `k` is armed: the next key says what the new Big Brother watches.
     BigBrother,
     /// The reports the Big Brothers filed.
     Reports,
@@ -511,13 +503,13 @@ pub struct App {
     /// A paste handed over in pieces: its opening marker is out, its closing
     /// one is not. Until it is, every piece of input belongs to that paste.
     pub paste_open: bool,
-    /// The session just landed in, and when. While this is fresh a lone `u`
-    /// is the understand chord instead of a character for the child.
-    understand_window: Option<(usize, Instant)>,
-    /// The next session spawned carries the understand prompt. It has to be a
-    /// flag rather than an argument because a spawn can cross the new-session
-    /// form and the "create the directory?" question before it happens.
-    spawn_understand: bool,
+    /// Every session on the pane at once, each in a tile of its own.
+    pub grid: bool,
+    /// What is typed goes to every live Claude session, not only the
+    /// selected one. Only ever on with the grid.
+    pub broadcast: bool,
+    /// Where each session on the pane was laid out, as of the last layout.
+    pub tiles: Vec<Tile>,
     /// Quitting to be started again, rather than quitting.
     pub restart_requested: bool,
     /// A build has replaced the binary this fleet was started from.
@@ -548,8 +540,8 @@ pub struct App {
     /// which is the difference between asking every six minutes and every half
     /// hour.
     spent_since_refresh: bool,
-    /// Whether the git panel is on screen. Toggled with `G` or Alt+Shift+G,
-    /// and off at start: most of the time the pane wants the room.
+    /// Whether the git panel is on screen. `g` shows it, `g` on it hides it;
+    /// off at start: most of the time the pane wants the room.
     pub show_git: bool,
     /// The column border being dragged with the mouse, if any.
     pub drag: Option<Drag>,
@@ -641,6 +633,17 @@ const WAIT_GAP: Duration = Duration::from_secs(6);
 /// How many reports the list keeps.
 const REPORT_LOG: usize = 200;
 
+/// One session's place on the pane: the pane itself, or a tile of the grid.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Tile {
+    /// The session drawn there.
+    pub idx: usize,
+    /// Borders included.
+    pub area: ratatui::layout::Rect,
+    /// The orchestrator's tile: bigger, with a border of its own.
+    pub main: bool,
+}
+
 /// A border between columns that the mouse can move.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Drag {
@@ -722,8 +725,9 @@ impl App {
             pane_x: 0,
             pane_y: 0,
             paste_open: false,
-            understand_window: None,
-            spawn_understand: false,
+            grid: false,
+            broadcast: false,
+            tiles: Vec::new(),
             restart_requested: false,
             update_ready: false,
             release: None,
@@ -891,7 +895,7 @@ impl App {
 
     /// Spawn with arguments for the child: `--resume <id>`, or the remote
     /// flags of `SpawnKind`. A session picked up where it was left is an
-    /// ordinary session in every other respect, down to the understand prompt.
+    /// ordinary session in every other respect.
     pub fn spawn_session_with(&mut self, cwd: PathBuf, args: &[String]) -> Result<()> {
         if !cwd.is_dir() {
             self.notify(format!("no such directory: {}", cwd.display()));
@@ -907,19 +911,7 @@ impl App {
         let label = self.sessions[idx].label.clone();
         self.selected = idx;
         self.mode = Mode::Focus;
-
-        if std::mem::take(&mut self.spawn_understand) {
-            // The child has no prompt box yet; the session holds the text and
-            // types it in once it has one.
-            let idx = self.selected;
-            let prompt = config::understand_prompt();
-            self.sessions[idx].queue_prompt(&prompt);
-            self.understand_window = None;
-            self.notify(format!("{label}: \"{prompt}\" will go into the prompt"));
-        } else {
-            self.open_understand_window(self.selected);
-            self.notify(format!("started {label}"));
-        }
+        self.notify(format!("started {label}"));
         Ok(())
     }
 
@@ -988,15 +980,87 @@ impl App {
         Ok(())
     }
 
-    /// Arm `u` and wait for the key that says which session it is for.
-    pub fn arm_understand(&mut self) {
-        self.mode = Mode::Understand;
-        self.notify("understand project: F1-F9 session, u new, enter selected, esc cancels");
+    /// The session that runs the others: the first live Big Brother. The
+    /// grid gives it the big tile.
+    pub fn orchestrator(&self) -> Option<usize> {
+        self.sessions
+            .iter()
+            .position(|s| s.is_alive() && s.watch.is_some() && !s.is_companion())
     }
 
-    /// The next spawn, wherever it comes from, carries the prompt.
-    pub fn arm_understand_spawn(&mut self) {
-        self.spawn_understand = true;
+    /// Every session on the pane at once, or back to the selected one alone.
+    pub fn toggle_grid(&mut self) {
+        self.grid = !self.grid;
+        if !self.grid {
+            self.broadcast = false;
+        }
+        self.selection = None;
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Typing goes to every live Claude session, or back to the selected one.
+    pub fn toggle_broadcast(&mut self) {
+        self.broadcast = !self.broadcast;
+        if self.broadcast {
+            self.grid = true;
+            // Somewhere to type from: the selected session, or the first one
+            // that takes what is typed.
+            if !self.receives(self.selected)
+                && let Some(i) = (0..self.sessions.len()).find(|&i| self.receives(i))
+            {
+                self.selected = i;
+            }
+            if self.receives(self.selected) {
+                self.mode = Mode::Focus;
+            } else {
+                self.broadcast = false;
+                self.notify("no live Claude session to write to");
+            }
+        }
+        self.selection = None;
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a session takes what is typed to all of them: a live Claude.
+    /// A shell would run a prompt as a command.
+    pub fn receives(&self, idx: usize) -> bool {
+        self.sessions
+            .get(idx)
+            .is_some_and(|s| s.is_alive() && !s.shell)
+    }
+
+    /// The sessions the keyboard writes to right now: the selected one, or
+    /// with write-to-all on, every live Claude session.
+    pub fn targets(&self) -> Vec<usize> {
+        if self.broadcast {
+            (0..self.sessions.len())
+                .filter(|&i| self.receives(i))
+                .collect()
+        } else if self.selected < self.sessions.len() {
+            vec![self.selected]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// `r`: install the release found on GitHub, or restart into whatever
+    /// build is in place.
+    pub fn update(&mut self) {
+        if !self.update_ready && self.release.is_some() {
+            self.install_update();
+        } else {
+            self.request_restart();
+        }
+    }
+
+    /// `x`: a live session is killed, after a yes; a finished one's card
+    /// goes at once.
+    pub fn close_or_kill(&mut self) {
+        match self.selected_session().map(|s| s.is_alive()) {
+            Some(true) => self.mode = Mode::ConfirmKill,
+            Some(false) => self.close_selected(),
+            None => {}
+        }
     }
 
     /// Quit in the way that brings the fleet back, running the new build.
@@ -1273,7 +1337,6 @@ impl App {
         if self.sessions.len() > before {
             let idx = self.selected;
             self.sessions[idx].queue_submit("/login");
-            self.understand_window = None;
             self.notify("log in to the other account here — fleet saves it once it is signed in");
         }
     }
@@ -1379,7 +1442,7 @@ impl App {
         let dirty = Arc::clone(&self.dirty);
         std::thread::spawn(move || {
             // No network is an ordinary state for a laptop, and nothing worth
-            // a status line unless someone pressed `i` and is waiting to hear:
+            // a status line unless someone asked and is waiting to hear:
             // the next periodic check is a few minutes away regardless.
             match update::check(repo.as_deref()) {
                 Ok(Some(rel)) => {
@@ -1891,7 +1954,7 @@ impl App {
                 UpdateEvent::Found(rel) => {
                     // Said once per release, not on every periodic check.
                     if self.release.as_ref().map(|r| &r.tag) != Some(&rel.tag) {
-                        self.notify(format!("{} is out — i installs it", rel.tag));
+                        self.notify(format!("{} is out — r installs it", rel.tag));
                     }
                     self.release = Some(rel);
                 }
@@ -1962,27 +2025,8 @@ impl App {
         Ok(())
     }
 
-    /// Drop an armed prompt that never got a session, so it cannot ride along
-    /// with an unrelated spawn later.
-    pub fn disarm_understand_spawn(&mut self) {
-        self.spawn_understand = false;
-    }
-
-    /// Start the window in which a lone `u` is still the chord.
-    pub fn open_understand_window(&mut self, idx: usize) {
-        self.understand_window = Some((idx, Instant::now()));
-    }
-
-    /// Read the window back, if it is still open and still points somewhere.
-    /// Consuming it either way keeps a stale window from firing much later.
-    pub fn take_understand_window(&mut self) -> Option<usize> {
-        let (idx, at) = self.understand_window.take()?;
-        (at.elapsed() <= config::understand_window() && idx < self.sessions.len()).then_some(idx)
-    }
-
     /// Put the prompt into a session that already exists.
     pub fn understand(&mut self, idx: usize) {
-        self.understand_window = None;
         let Some(s) = self.sessions.get_mut(idx) else {
             self.notify("no such session");
             return;
@@ -2128,7 +2172,6 @@ impl App {
         };
         self.form = None;
         self.mode = Mode::Nav;
-        self.spawn_understand = false;
         let (tx, rx) = mpsc::channel();
         let dirty = Arc::clone(&self.dirty);
         let name = repo.full_name.clone();
@@ -2186,9 +2229,6 @@ impl App {
         if kind == SpawnKind::Local {
             return self.spawn_session(cwd);
         }
-        // The understand prompt is for a fresh local box; a cloud session or
-        // the teleport picker has no place for it.
-        self.spawn_understand = false;
         self.spawn_session_with(cwd, &kind.args())?;
         if let Some(s) = self.sessions.last() {
             let label = s.label.clone();
@@ -2201,14 +2241,6 @@ impl App {
     }
 
     pub fn open_new_session_form(&mut self) {
-        self.open_new_session_form_with(false);
-    }
-
-    /// The form, with the understand prompt armed or explicitly disarmed.
-    /// Opening it plainly has to clear the flag: an abandoned `u` from earlier
-    /// must not ride along with the next ordinary new session.
-    pub fn open_new_session_form_with(&mut self, understand: bool) {
-        self.spawn_understand = understand;
         // A fresh form means the earlier "create it?" question is void.
         self.pending_mkdir = None;
         let default = self.default_cwd();
@@ -2300,7 +2332,7 @@ impl App {
             return;
         };
         if s.watch.is_some() {
-            self.notify("a Big Brother's scope is fixed when it starts — B starts another");
+            self.notify("a Big Brother's scope is fixed when it starts — k starts another");
             return;
         }
         s.group = group;
@@ -2849,7 +2881,7 @@ impl App {
 
     pub fn open_reports(&mut self) {
         if self.reports.is_empty() {
-            self.notify("no reports yet — B starts a Big Brother");
+            self.notify("no reports yet — k starts a Big Brother");
             return;
         }
         self.unread_reports = 0;
@@ -2867,9 +2899,10 @@ impl App {
             let died = s.is_alive() && !s.poll_alive();
             // Output of a pane nobody is looking at changes nothing on screen,
             // so a busy session in the background no longer forces a redraw
-            // every frame. Its card only changes when it dies.
+            // every frame. Its card only changes when it dies. The grid shows
+            // them all.
             let settled = s.settle_resize();
-            if (s.take_output() || settled) && i == self.selected || died {
+            if (s.take_output() || settled) && (self.grid || i == self.selected) || died {
                 self.dirty.store(true, Ordering::Relaxed);
             }
             // Text queued before the child painted its input box goes in as
@@ -3041,29 +3074,20 @@ mod tests {
     }
 
     #[test]
-    fn the_understand_window_needs_a_session_behind_it() {
+    fn leaving_the_grid_stops_writing_to_all() {
         let mut app = app();
-        app.open_understand_window(0);
-        // The window points at a session that is not there, so a `u` arriving
-        // now is an ordinary letter.
-        assert!(app.take_understand_window().is_none());
+        app.toggle_grid();
+        app.broadcast = true;
+        app.toggle_grid();
+        assert!(!app.grid && !app.broadcast);
     }
 
     #[test]
-    fn a_stale_window_no_longer_answers() {
+    fn writing_to_all_needs_someone_to_write_to() {
         let mut app = app();
-        app.understand_window = Some((0, Instant::now() - config::understand_window() * 2));
-        assert!(app.take_understand_window().is_none());
-    }
-
-    #[test]
-    fn the_window_answers_once() {
-        let mut app = app();
-        app.open_understand_window(0);
-        // Consumed either way: a window left open would fire much later, on a
-        // `u` that meant nothing of the sort.
-        let _ = app.take_understand_window();
-        assert!(app.understand_window.is_none());
+        app.toggle_broadcast();
+        assert!(!app.broadcast);
+        assert!(app.targets().is_empty());
     }
 
     fn aged(secs: u64) -> usage::Usage {
@@ -3141,22 +3165,6 @@ mod tests {
 
         app.usage_refresh.store(4242, Ordering::Relaxed);
         assert!(app.foreign().is_empty());
-    }
-
-    #[test]
-    fn an_abandoned_form_drops_its_armed_prompt() {
-        let mut app = app();
-        app.arm_understand_spawn();
-        app.disarm_understand_spawn();
-        assert!(!app.spawn_understand);
-    }
-
-    #[test]
-    fn an_ordinary_new_session_form_clears_an_older_arming() {
-        let mut app = app();
-        app.arm_understand_spawn();
-        app.open_new_session_form();
-        assert!(!app.spawn_understand);
     }
 
     #[test]

@@ -51,8 +51,10 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 
 use fleet_core::{accounts, commitmsg, git, history, registry, repos};
 
+use ratatui::layout::{Position, Rect};
+
 use crate::{
-    app::{App, Drag, GitHit, Mode, SpawnKind},
+    app::{App, Drag, GitHit, Mode, SpawnKind, Tile},
     input::Input,
 };
 
@@ -927,11 +929,6 @@ fn dispatch(app: &mut App, input: &Input, ev: Event) -> Result<()> {
                     // as a key press would submit half a prompt.
                     if app.paste_open || burst.text.chars().count() > BURST_MIN {
                         handle_paste(app, &burst.text, burst.capped);
-                    } else if app.mode == Mode::Focus && burst.text == "u" && understand_chord(app)
-                    {
-                        // A `u` on its own, moments after landing in a session,
-                        // is the second half of the chord. A `u` that starts a
-                        // word is not: the burst carries the rest of it.
                     } else {
                         for k in burst.text.chars() {
                             let code = if k == '\n' {
@@ -1029,8 +1026,8 @@ fn drain_key_burst(input: &Input, first: char) -> Burst {
     }
 }
 
-/// Keep every PTY the same size as the pane, so switching sessions never shows
-/// a stale layout.
+/// Keep every PTY the size of what it is drawn in: its tile on the grid, the
+/// pane otherwise, so switching sessions never shows a stale layout.
 fn sync_pane_size(terminal: &Tui, app: &mut App) -> Result<()> {
     let size = terminal.size()?.into();
     app.term = size;
@@ -1040,15 +1037,23 @@ fn sync_pane_size(terminal: &Tui, app: &mut App) -> Result<()> {
     app.pane_x = inner.x;
     app.pane_y = inner.y;
     let (rows, cols) = ui::pane_inner(area);
-    if (rows, cols) == (app.pane_rows, app.pane_cols) {
-        return Ok(());
-    }
+    let tiles = ui::tiles(app, area);
+    let changed = (rows, cols) != (app.pane_rows, app.pane_cols) || tiles != app.tiles;
     app.pane_rows = rows;
     app.pane_cols = cols;
-    for s in &mut app.sessions {
-        s.resize(rows, cols);
+    for (i, s) in app.sessions.iter_mut().enumerate() {
+        // A session without a tile is sized for the pane, which is where it
+        // goes when it is picked.
+        let (r, c) = tiles
+            .iter()
+            .find(|t| t.idx == i)
+            .map_or((rows, cols), |t| ui::pane_inner(t.area));
+        s.resize(r, c);
     }
-    app.dirty.store(true, Ordering::Relaxed);
+    app.tiles = tiles;
+    if changed {
+        app.dirty.store(true, Ordering::Relaxed);
+    }
     Ok(())
 }
 
@@ -1061,101 +1066,45 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
     // Reserved function keys work in every mode, so a pane that swallows all
     // other input still has a guaranteed way out. They are deliberately not
     // chords: Claude Code binds plenty of Ctrl combinations itself.
-    // An armed `u` has first claim on the function keys: they are what says
-    // which session it meant, so they go through the chord, not around it.
     if let KeyCode::F(n) = key.code
         && key.modifiers.is_empty()
-        && app.mode != Mode::Understand
-        && handle_reserved_fkey(app, n, false)?
+        && handle_reserved_fkey(app, n)?
     {
         return Ok(());
     }
 
-    // Alt+Shift+G hides or shows the panel from anywhere, a session included.
-    // Terminals disagree on whether the shift shows up as the modifier, the
-    // capital, or both, so any of them counts.
-    if key.modifiers.contains(KeyModifiers::ALT)
-        && !key.modifiers.contains(KeyModifiers::CONTROL)
-        && (key.code == KeyCode::Char('G')
-            || (key.code == KeyCode::Char('g') && key.modifiers.contains(KeyModifiers::SHIFT)))
+    // Alt and a list key does what that key does on the list, from wherever
+    // the plain letter would be typed instead: a session, the git panel, the
+    // editor. Quitting is left out; one chord should not end every session.
+    if key.modifiers == KeyModifiers::ALT
+        && let KeyCode::Char(c) = key.code
         && matches!(
             app.mode,
             Mode::Nav | Mode::Focus | Mode::Git | Mode::Commit | Mode::Ide
         )
+        && list_key(app, c)
     {
-        app.toggle_git();
-        return Ok(());
-    }
-
-    // Alt+Shift+V turns voice on or off from anywhere, a session included:
-    // the hands are elsewhere when voice is wanted, and F10 first is a step
-    // too many. Plain Alt+V is the image paste, so the shift stays.
-    if key.modifiers.contains(KeyModifiers::ALT)
-        && !key.modifiers.contains(KeyModifiers::CONTROL)
-        && (key.code == KeyCode::Char('V')
-            || (key.code == KeyCode::Char('v') && key.modifiers.contains(KeyModifiers::SHIFT)))
-        && matches!(
-            app.mode,
-            Mode::Nav | Mode::Focus | Mode::Git | Mode::Commit | Mode::Ide
-        )
-    {
-        app.toggle_voice();
-        return Ok(());
-    }
-
-    // Alt+G reaches the git panel from inside a session too, where a plain `g`
-    // is only a letter typed into Claude. Pressed on the panel, it goes back.
-    if key.code == KeyCode::Char('g')
-        && key.modifiers == KeyModifiers::ALT
-        && matches!(
-            app.mode,
-            Mode::Nav | Mode::Focus | Mode::Git | Mode::Commit | Mode::Ide
-        )
-    {
-        if app.mode.on_git() {
-            leave_git(app);
-        } else {
-            app.focus_git();
-        }
-        return Ok(());
-    }
-
-    // Alt+E puts the editor on the pane from anywhere, a session included;
-    // pressed in the editor, it gives the pane back to the session.
-    if key.code == KeyCode::Char('e')
-        && key.modifiers == KeyModifiers::ALT
-        && matches!(
-            app.mode,
-            Mode::Nav | Mode::Focus | Mode::Git | Mode::Commit | Mode::Ide
-        )
-    {
-        if app.mode == Mode::Ide {
-            leave_git(app);
-        } else {
-            app.open_ide();
-        }
         return Ok(());
     }
 
     match app.mode {
         Mode::Nav => handle_nav(app, key),
         Mode::Focus => handle_focus(app, key)?,
-        Mode::Understand => handle_understand(app, key)?,
         Mode::NewSession => handle_form(app, key)?,
         Mode::Help => app.mode = Mode::Nav,
         Mode::ConfirmKill => match key.code {
-            KeyCode::Char('t') | KeyCode::Char('y') => {
+            KeyCode::Char('y') => {
                 app.kill_selected();
                 app.mode = Mode::Nav;
             }
             _ => app.mode = Mode::Nav,
         },
         Mode::ConfirmRestart => match key.code {
-            KeyCode::Char('t') | KeyCode::Char('y') => app.restart(),
+            KeyCode::Char('y') => app.restart(),
             _ => app.mode = Mode::Nav,
         },
         Mode::ConfirmMkdir => match key.code {
-            KeyCode::Char('t') | KeyCode::Char('y') | KeyCode::Enter => app.resolve_mkdir(true)?,
+            KeyCode::Char('y') | KeyCode::Enter => app.resolve_mkdir(true)?,
             _ => app.resolve_mkdir(false)?,
         },
         Mode::Resume => handle_resume(app, key)?,
@@ -1168,9 +1117,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
             KeyCode::Char(c) if c.is_ascii_alphabetic() => {
                 app.set_group(Some(c.to_ascii_lowercase()));
             }
-            KeyCode::Char('-' | ' ') | KeyCode::Backspace | KeyCode::Delete => {
-                app.set_group(None);
-            }
+            KeyCode::Char('-') => app.set_group(None),
             _ => app.mode = Mode::Nav,
         },
         Mode::BigBrother => match key.code {
@@ -1185,29 +1132,29 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
             _ => app.mode = Mode::Nav,
         },
         Mode::Reports => match key.code {
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Down => {
                 app.reports_scroll = app.reports_scroll.saturating_sub(1);
             }
-            KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::Up => {
                 app.reports_scroll =
                     (app.reports_scroll + 1).min(app.reports.len().saturating_sub(1));
             }
             _ => app.mode = Mode::Nav,
         },
         Mode::PushFailed => match key.code {
-            KeyCode::Char('f') | KeyCode::Char('c') | KeyCode::Enter => app.fix_push()?,
-            KeyCode::Char('r') | KeyCode::Char('p') => app.retry_push(),
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Enter => app.fix_push()?,
+            KeyCode::Char('r') => app.retry_push(),
+            KeyCode::Down => {
                 if let Some(p) = app.push_failed.as_mut() {
                     p.scroll += 1;
                 }
             }
-            KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::Up => {
                 if let Some(p) = app.push_failed.as_mut() {
                     p.scroll = p.scroll.saturating_sub(1);
                 }
             }
-            KeyCode::Esc | KeyCode::Char('q') => app.close_push_failed(),
+            KeyCode::Esc => app.close_push_failed(),
             _ => {}
         },
     }
@@ -1215,10 +1162,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
 }
 
 /// The always-available function keys. Returns whether the key was consumed.
-///
-/// `understand` marks the press as the target half of the `u` chord: whichever
-/// session it lands on gets the prompt typed into it.
-fn handle_reserved_fkey(app: &mut App, n: u8, understand: bool) -> Result<bool> {
+fn handle_reserved_fkey(app: &mut App, n: u8) -> Result<bool> {
     match n {
         1..=9 => {
             let idx = (n - 1) as usize;
@@ -1227,9 +1171,6 @@ fn handle_reserved_fkey(app: &mut App, n: u8, understand: bool) -> Result<bool> 
                 // sessions open spawns the third instead of complaining.
                 app.form = None;
                 app.pending_mkdir = None;
-                if understand {
-                    app.arm_understand_spawn();
-                }
                 let cwd = app.default_cwd();
                 app.spawn_session(cwd)?;
                 return Ok(true);
@@ -1247,15 +1188,9 @@ fn handle_reserved_fkey(app: &mut App, n: u8, understand: bool) -> Result<bool> 
             app.form = None;
             app.pending_mkdir = None;
             app.select_index(idx);
-            if understand {
-                app.understand(idx);
-                return Ok(true);
-            }
             // Jumping to a live session lands you inside it, ready to type.
             if app.sessions[idx].is_alive() {
                 app.mode = Mode::Focus;
-                // Landing here arms the other half of the chord: `u` next.
-                app.open_understand_window(idx);
             } else {
                 app.mode = Mode::Nav;
                 app.notify("session finished — selected, but there is nowhere to type");
@@ -1268,7 +1203,7 @@ fn handle_reserved_fkey(app: &mut App, n: u8, understand: bool) -> Result<bool> 
             Ok(true)
         }
         11 => {
-            app.open_new_session_form_with(understand);
+            app.open_new_session_form();
             Ok(true)
         }
         12 => {
@@ -1279,71 +1214,67 @@ fn handle_reserved_fkey(app: &mut App, n: u8, understand: bool) -> Result<bool> 
     }
 }
 
-fn handle_nav(app: &mut App, key: KeyEvent) {
-    match key.code {
-        KeyCode::Char('q') | KeyCode::Esc => {
-            if app.unsaved_guard("q") {
-                app.should_quit = true;
-            }
-        }
-        KeyCode::Char('e') => app.open_ide(),
-        KeyCode::Char('j') | KeyCode::Down => app.select(1),
-        KeyCode::Char('k') | KeyCode::Up => app.select(-1),
-        KeyCode::Enter | KeyCode::Tab | KeyCode::Char('l') | KeyCode::Right => {
-            if app.selected_session().is_some_and(|s| s.is_alive()) {
-                app.mode = Mode::Focus;
-            }
-        }
-        KeyCode::Char('n') => app.open_new_session_form(),
-        KeyCode::Char('a') => app.open_accounts(),
-        KeyCode::Char('s') => {
+/// A key of the session list: one letter, one action. Plain on the list, with
+/// Alt everywhere else. Returns whether the letter is one of them.
+///
+/// The letters stay clear of the ones Claude Code takes with Alt itself (`b`
+/// `d` `f` `m` `o` `p` `t` `v` `y`), so the chord never shadows it.
+fn list_key(app: &mut App, c: char) -> bool {
+    match c.to_ascii_lowercase() {
+        'n' => app.open_new_session_form(),
+        's' => {
             if let Err(e) = app.spawn_shell() {
                 app.notify(format!("no shell: {e:#}"));
             }
         }
-        KeyCode::Char('u') => app.arm_understand(),
-        KeyCode::Char('r') => app.request_restart(),
-        // Shift, because `r` is the restart and the two are one keypress apart
-        // in a list where one of them costs every running session.
-        KeyCode::Char('R') => app.open_resume_picker(),
-        KeyCode::Char('x') => {
-            if app.selected_session().is_some_and(|s| s.is_alive()) {
-                app.mode = Mode::ConfirmKill;
-            }
+        // On the editor, the key gives the pane back.
+        'e' if app.mode == Mode::Ide => leave_git(app),
+        'e' => app.open_ide(),
+        // On the panel, the key puts it away.
+        'g' if app.mode.on_git() => {
+            app.toggle_git();
+            leave_git(app);
         }
-        KeyCode::Char('w') => {
-            // Only close a pane whose process is already gone; killing is `x`.
-            if app.selected_session().is_some_and(|s| !s.is_alive()) {
-                app.close_selected();
-            } else {
-                app.notify("the session is still alive — x first");
-            }
-        }
-        // Shift, for the same reason `R` is: `u` next to it arms the chord, and
-        // this one spawns a process rather than typing into one.
-        KeyCode::Char('U') => {
-            if app.usage_refreshing() {
-                app.notify("limits are already being refreshed");
-            } else {
-                app.refresh_usage();
-                app.notify("asking Claude Code for fresh limits");
-            }
-        }
-        // `U` would read better, but it has belonged to the limits for longer.
-        KeyCode::Char('i') => app.install_update(),
-        KeyCode::Char('g') => app.focus_git(),
-        KeyCode::Char('G') => app.toggle_git(),
-        KeyCode::Char('b') => app.open_branch_picker(),
-        KeyCode::Char('t') => {
+        'g' => app.focus_git(),
+        'w' => app.toggle_grid(),
+        '0' => app.toggle_broadcast(),
+        'a' => app.open_accounts(),
+        'c' => app.open_resume_picker(),
+        'u' => app.understand(app.selected),
+        'x' => app.close_or_kill(),
+        'j' => {
             if app.selected_session().is_some() {
                 app.mode = Mode::Tag;
             }
         }
-        KeyCode::Char('B') => app.mode = Mode::BigBrother,
-        KeyCode::Char('A') => app.open_reports(),
-        KeyCode::Char('v') => app.toggle_voice(),
+        'k' => app.mode = Mode::BigBrother,
+        'i' => app.open_reports(),
+        'h' => app.toggle_voice(),
+        'r' => app.update(),
+        _ => return false,
+    }
+    true
+}
+
+fn handle_nav(app: &mut App, key: KeyEvent) {
+    match key.code {
+        KeyCode::Char('q') => {
+            if app.unsaved_guard("q") {
+                app.should_quit = true;
+            }
+        }
+        KeyCode::Down => app.select(1),
+        KeyCode::Up => app.select(-1),
+        KeyCode::Enter => {
+            if app.selected_session().is_some_and(|s| s.is_alive()) {
+                app.mode = Mode::Focus;
+            }
+        }
         KeyCode::Char('?') => app.mode = Mode::Help,
         KeyCode::Char(c @ ('[' | ']' | '{' | '}')) => resize_by_key(app, c),
+        KeyCode::Char(c) => {
+            list_key(app, c);
+        }
         _ => {}
     }
 }
@@ -1353,13 +1284,21 @@ fn handle_nav(app: &mut App, key: KeyEvent) {
 /// starts from now on.
 fn handle_accounts(app: &mut App, key: KeyEvent) {
     match key.code {
-        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('a') => app.close_accounts(),
-        KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => app.move_account_cursor(-1),
-        KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => app.move_account_cursor(1),
+        KeyCode::Esc => app.close_accounts(),
+        KeyCode::Up => app.move_account_cursor(-1),
+        KeyCode::Down => app.move_account_cursor(1),
         KeyCode::Enter => app.choose_account(true),
         KeyCode::Char('s') => app.choose_account(false),
-        KeyCode::Char('n' | '+') => app.add_account(),
-        KeyCode::Char('d') | KeyCode::Delete => app.forget_account(),
+        KeyCode::Char('n') => app.add_account(),
+        KeyCode::Char('d') => app.forget_account(),
+        KeyCode::Char('r') => {
+            if app.usage_refreshing() {
+                app.notify("limits are already being refreshed");
+            } else {
+                app.refresh_usage();
+                app.notify("asking Claude Code for fresh limits");
+            }
+        }
         _ => {}
     }
 }
@@ -1371,19 +1310,21 @@ fn handle_git(app: &mut App, key: KeyEvent) {
     match key.code {
         // An open preview closes first, giving the pane back to the session.
         KeyCode::Esc if app.git_view.preview_open => app.git_view.preview_open = false,
-        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('g') => app.mode = Mode::Nav,
-        KeyCode::Char('M') => app.cycle_commit_model(),
-        KeyCode::Char('G') => app.toggle_git(),
+        KeyCode::Esc => app.mode = Mode::Nav,
+        KeyCode::Char('g') => {
+            list_key(app, 'g');
+        }
+        KeyCode::Char('o') => app.cycle_commit_model(),
         KeyCode::Char('b') => app.open_branch_picker(),
         KeyCode::Char('c') => app.focus_commit(),
         KeyCode::Char('p') => app.push(),
         KeyCode::Char('f') => app.fetch(),
-        KeyCode::Char('P') => app.pull(),
+        KeyCode::Char('l') => app.pull(),
         KeyCode::Char('m') => app.generate_message(),
-        KeyCode::Char('j') | KeyCode::Down => app.with_git(|v, s| {
+        KeyCode::Down => app.with_git(|v, s| {
             v.move_cursor(s, 1);
         }),
-        KeyCode::Char('k') | KeyCode::Up => {
+        KeyCode::Up => {
             // The message box sits above the list: up off its top goes there.
             let mut moved = true;
             app.with_git(|v, s| moved = v.move_cursor(s, -1));
@@ -1393,9 +1334,9 @@ fn handle_git(app: &mut App, key: KeyEvent) {
         }
         KeyCode::Home => app.with_git(|v, s| v.home(s)),
         KeyCode::End => app.with_git(|v, s| v.end(s)),
-        KeyCode::Enter | KeyCode::Char(' ') => app.with_git(|v, _| v.toggle()),
-        KeyCode::Char('l') | KeyCode::Right => app.with_git(|v, _| v.open()),
-        KeyCode::Char('h') | KeyCode::Left => {
+        KeyCode::Enter => app.with_git(|v, _| v.toggle()),
+        KeyCode::Right => app.with_git(|v, _| v.open()),
+        KeyCode::Left => {
             let mut closed = false;
             app.with_git(|v, _| closed = v.close());
             // Nothing left to close: left leaves the panel, the way it leaves
@@ -1406,8 +1347,6 @@ fn handle_git(app: &mut App, key: KeyEvent) {
         }
         KeyCode::PageDown => app.git_view.scroll_preview(page),
         KeyCode::PageUp => app.git_view.scroll_preview(-page),
-        KeyCode::Char('J') => app.git_view.scroll_preview(1),
-        KeyCode::Char('K') => app.git_view.scroll_preview(-1),
         KeyCode::Char(c @ ('[' | ']' | '{' | '}')) => resize_by_key(app, c),
         _ => {}
     }
@@ -1462,7 +1401,6 @@ fn handle_commit(app: &mut App, key: KeyEvent) {
             text.clear();
             *cur = 0;
         }
-        KeyCode::Tab => app.mode = Mode::Git,
         KeyCode::Char(c) if !ctrl => msgedit::insert(text, cur, c.encode_utf8(&mut [0; 4])),
         _ => {}
     }
@@ -1628,12 +1566,45 @@ fn handle_click(app: &mut App, m: MouseEvent) {
             // Out of the message box and back to the list, or onto the panel.
             app.focus_git();
         }
-    } else if app.selected_session().is_some_and(|s| s.is_alive()) {
-        app.mode = Mode::Focus;
     } else {
-        app.mode = Mode::Nav;
+        // On the grid the click picks the tile it lands on.
+        if let Some(t) = tile_at(app, m.column, m.row) {
+            app.select_index(t.idx);
+        }
+        app.mode = if app.selected_session().is_some_and(|s| s.is_alive()) {
+            Mode::Focus
+        } else {
+            Mode::Nav
+        };
     }
     app.dirty.store(true, Ordering::Relaxed);
+}
+
+/// Whether the pane is showing sessions, rather than the editor or a diff.
+fn sessions_on_pane(app: &App) -> bool {
+    app.mode != Mode::Ide && !(app.mode.on_git() && app.git_view.preview_open)
+}
+
+/// The tile under the pointer, borders included.
+fn tile_at(app: &App, column: u16, row: u16) -> Option<Tile> {
+    let at = Position::new(column, row);
+    app.tiles
+        .iter()
+        .copied()
+        .find(|t| t.area.contains(at))
+        .filter(|_| sessions_on_pane(app))
+}
+
+/// Where a session's screen is drawn, borders excluded: its tile, or the pane
+/// when it has none.
+fn tile_inner(app: &App, idx: usize) -> Rect {
+    app.tiles
+        .iter()
+        .find(|t| t.idx == idx)
+        .map_or(
+            Rect::new(app.pane_x, app.pane_y, app.pane_cols, app.pane_rows),
+            |t| ui::pane_inner_rect(t.area),
+        )
 }
 
 /// The branch list. Letters narrow it down rather than doing their usual job,
@@ -1647,7 +1618,7 @@ fn handle_branch(app: &mut App, key: KeyEvent) {
                 p.move_cursor(-1);
             }
         }
-        KeyCode::Down | KeyCode::Tab => {
+        KeyCode::Down => {
             if let Some(p) = app.branches.as_mut() {
                 p.move_cursor(1);
             }
@@ -1671,89 +1642,52 @@ fn handle_branch(app: &mut App, key: KeyEvent) {
 /// reaches the fleet underneath.
 fn handle_resume(app: &mut App, key: KeyEvent) -> Result<()> {
     match key.code {
-        KeyCode::Char('j') | KeyCode::Down => {
+        KeyCode::Down => {
             if let Some(p) = app.resume.as_mut() {
                 p.move_cursor(1);
             }
         }
-        KeyCode::Char('k') | KeyCode::Up => {
+        KeyCode::Up => {
             if let Some(p) = app.resume.as_mut() {
                 p.move_cursor(-1);
             }
         }
         KeyCode::Enter => app.resume_selected()?,
-        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('R') => app.close_resume_picker(),
+        KeyCode::Esc => app.close_resume_picker(),
         _ => {}
     }
     Ok(())
 }
 
-/// The armed `u` waiting to be told which session it is for.
-///
-/// Every key answers it, one way or another: a target key does the thing, and
-/// anything else calls the chord off rather than doing its usual job, so a
-/// stray press cannot start a session or kill one by accident.
-fn handle_understand(app: &mut App, key: KeyEvent) -> Result<()> {
-    app.mode = Mode::Nav;
-    match key.code {
-        KeyCode::F(n) => {
-            handle_reserved_fkey(app, n, true)?;
-        }
-        // The dialog picks the directory; the prompt rides along with it.
-        KeyCode::Char('n') => app.open_new_session_form_with(true),
-        // `u u` is the quick one: a new session in the first free slot, no
-        // dialog, exactly like the free-slot function key.
-        KeyCode::Char('u') => {
-            let slot = app.sessions.len();
-            if slot >= 9 {
-                app.notify("every F1-F9 slot is taken");
-            } else {
-                handle_reserved_fkey(app, (slot + 1) as u8, true)?;
-            }
-        }
-        KeyCode::Enter | KeyCode::Tab => {
-            if app.sessions.is_empty() {
-                app.notify("no sessions — u u starts one");
-            } else {
-                app.understand(app.selected);
-            }
-        }
-        _ => app.notify("understand project cancelled"),
-    }
-    Ok(())
-}
-
-/// The other half of the chord: a lone `u` typed just after landing in a
-/// session. Returns whether it was the chord and has been dealt with.
-fn understand_chord(app: &mut App) -> bool {
-    let Some(idx) = app.take_understand_window() else {
-        return false;
-    };
-    app.understand(idx);
-    true
-}
-
 fn handle_focus(app: &mut App, key: KeyEvent) -> Result<()> {
     let git_fits = app.git_fits;
+    let grid = app.grid;
+    let broadcast = app.broadcast;
     let Some(session) = app.selected_session_mut() else {
         app.mode = Mode::Nav;
         return Ok(());
     };
     if !session.is_alive() {
         app.mode = Mode::Nav;
-        app.notify("session finished — its card goes by itself after a minute, w closes it now");
+        app.notify("session finished — its card goes by itself after a minute, x closes it now");
         return Ok(());
     }
 
     // A left arrow with nowhere left to go in the input steps out to the
-    // session list, which sits to the left — the same as F10.
-    if key.code == KeyCode::Left && key.modifiers.is_empty() && session.cursor_at_prompt_start() {
+    // session list, which sits to the left — the same as F10. Only with the
+    // pane to itself: on the grid, what is beside a tile is another tile.
+    if !grid
+        && key.code == KeyCode::Left
+        && key.modifiers.is_empty()
+        && session.cursor_at_prompt_start()
+    {
         app.mode = Mode::Nav;
         return Ok(());
     }
     // And a right arrow past the end of the input steps over to the git
     // panel on the right.
-    if key.code == KeyCode::Right
+    if !grid
+        && key.code == KeyCode::Right
         && key.modifiers.is_empty()
         && git_fits
         && session.cursor_at_prompt_end()
@@ -1771,6 +1705,18 @@ fn handle_focus(app: &mut App, key: KeyEvent) -> Result<()> {
         && let Some(text) = clipimg::paste_text()
     {
         handle_paste(app, &text, false);
+        return Ok(());
+    }
+
+    if broadcast {
+        // Each session is asked for its own cursor mode: the same arrow is
+        // not the same bytes to all of them.
+        for i in app.targets() {
+            let s = &mut app.sessions[i];
+            if let Some(bytes) = keys::encode(key, s.application_cursor()) {
+                s.write_input(&bytes)?;
+            }
+        }
         return Ok(());
     }
 
@@ -1803,7 +1749,6 @@ fn handle_form(app: &mut App, key: KeyEvent) -> Result<()> {
             KeyCode::Esc => {
                 app.form = None;
                 app.mode = Mode::Nav;
-                app.disarm_understand_spawn();
             }
             KeyCode::Enter => app.start_remote()?,
             KeyCode::Up => form.repo_cursor = form.repo_cursor.saturating_sub(1),
@@ -1830,8 +1775,6 @@ fn handle_form(app: &mut App, key: KeyEvent) -> Result<()> {
         KeyCode::Esc => {
             app.form = None;
             app.mode = Mode::Nav;
-            // The abandoned form takes its armed prompt with it.
-            app.disarm_understand_spawn();
         }
         KeyCode::Enter => {
             // The form stays up until the path is settled: a missing directory
@@ -1888,8 +1831,11 @@ fn handle_mouse(app: &mut App, m: MouseEvent) {
         MouseEventKind::Drag(MouseButton::Left) => {
             if let Some(drag) = app.drag {
                 drag_to(app, drag, m.column);
-            } else if let Some(sel) = app.selection.as_mut().filter(|s| s.dragging) {
-                sel.head = pane_cell(app.pane_x, app.pane_y, app.pane_rows, app.pane_cols, m);
+            } else if let Some(sel) = app.selection.filter(|s| s.dragging) {
+                let head = pane_cell(tile_inner(app, sel.session), m);
+                if let Some(sel) = app.selection.as_mut() {
+                    sel.head = head;
+                }
                 app.dirty.store(true, Ordering::Relaxed);
             }
             return;
@@ -1956,9 +1902,12 @@ fn handle_mouse(app: &mut App, m: MouseEvent) {
         return;
     }
 
-    let (px, py) = (app.pane_x, app.pane_y);
-    let (rows, cols) = (app.pane_rows, app.pane_cols);
-    let Some(s) = app.selected_session_mut() else {
+    // On the grid the wheel scrolls the tile it is over, selected or not.
+    let idx = tile_at(app, m.column, m.row).map_or(app.selected, |t| t.idx);
+    let inner = tile_inner(app, idx);
+    let (px, py) = (inner.x, inner.y);
+    let (rows, cols) = (inner.height, inner.width);
+    let Some(s) = app.sessions.get_mut(idx) else {
         return;
     };
 
@@ -1982,33 +1931,39 @@ fn handle_mouse(app: &mut App, m: MouseEvent) {
     app.dirty.store(true, Ordering::Relaxed);
 }
 
-/// The pane cell under the pointer, clamped to the pane: a drag that runs off
-/// its edge keeps marking up to that edge.
-fn pane_cell(px: u16, py: u16, rows: u16, cols: u16, m: MouseEvent) -> (u16, u16) {
-    let row = m.row.saturating_sub(py).min(rows.saturating_sub(1));
-    let col = m.column.saturating_sub(px).min(cols.saturating_sub(1));
+/// The cell of a session's screen under the pointer, clamped to it: a drag
+/// that runs off its edge keeps marking up to that edge.
+fn pane_cell(inner: Rect, m: MouseEvent) -> (u16, u16) {
+    let row = m
+        .row
+        .saturating_sub(inner.y)
+        .min(inner.height.saturating_sub(1));
+    let col = m
+        .column
+        .saturating_sub(inner.x)
+        .min(inner.width.saturating_sub(1));
     (row, col)
 }
 
-/// A press inside the pane may be the start of a selection; one anywhere else
-/// drops the last one.
+/// A press inside a session's screen may be the start of a selection; one
+/// anywhere else drops the last one.
 fn start_selection(app: &mut App, m: MouseEvent) {
-    let inside = m.column >= app.pane_x
-        && m.column < app.pane_x + app.pane_cols
-        && m.row >= app.pane_y
-        && m.row < app.pane_y + app.pane_rows;
     if app.selection.take().is_some() {
         app.dirty.store(true, Ordering::Relaxed);
     }
-    if !inside
-        || !matches!(app.mode, Mode::Nav | Mode::Focus | Mode::Git | Mode::Commit)
-        || app.selected_session().is_none()
-    {
+    if !matches!(app.mode, Mode::Nav | Mode::Focus | Mode::Git | Mode::Commit) {
         return;
     }
-    let cell = pane_cell(app.pane_x, app.pane_y, app.pane_rows, app.pane_cols, m);
+    let Some(tile) = tile_at(app, m.column, m.row) else {
+        return;
+    };
+    let inner = ui::pane_inner_rect(tile.area);
+    if !inner.contains(Position::new(m.column, m.row)) {
+        return;
+    }
+    let cell = pane_cell(inner, m);
     app.selection = Some(app::Selection {
-        session: app.selected,
+        session: tile.idx,
         anchor: cell,
         head: cell,
         dragging: true,
@@ -2018,8 +1973,11 @@ fn start_selection(app: &mut App, m: MouseEvent) {
 /// The button came up: a drag is copied, the way terminals copy on release;
 /// a plain click was only a click and leaves nothing marked.
 fn finish_selection(app: &mut App, m: MouseEvent) {
-    let head = pane_cell(app.pane_x, app.pane_y, app.pane_rows, app.pane_cols, m);
-    let Some(sel) = app.selection.as_mut().filter(|s| s.dragging) else {
+    let Some(sel) = app.selection.filter(|s| s.dragging) else {
+        return;
+    };
+    let head = pane_cell(tile_inner(app, sel.session), m);
+    let Some(sel) = app.selection.as_mut() else {
         return;
     };
     sel.head = head;
@@ -2080,17 +2038,23 @@ fn handle_paste(app: &mut App, text: &str, keep_open: bool) {
         return;
     }
     let opening = !app.paste_open;
-    let Some(s) = app.selected_session_mut() else {
+    let targets = app.targets();
+    if targets.is_empty() {
         return;
-    };
-    let bytes = keys::encode_paste_chunk(text, s.bracketed_paste(), opening, !keep_open);
-    let big = bytes.len() >= 4096;
-    let _ = s.write_input(&bytes);
+    }
+    let mut size = 0;
+    for i in targets {
+        let s = &mut app.sessions[i];
+        let bytes = keys::encode_paste_chunk(text, s.bracketed_paste(), opening, !keep_open);
+        size = bytes.len();
+        let _ = s.write_input(&bytes);
+    }
+    let big = size >= 4096;
     app.paste_open = keep_open;
     if big && opening {
         // A paste this size takes visible time to reach the child; saying so
         // beats a pane that looks stuck.
-        let kb = bytes.len() / 1024;
+        let kb = size / 1024;
         let lines = text.lines().count();
         app.notify(format!("pasting {kb} KB ({lines} lines) — F10 still works"));
     }
@@ -2123,10 +2087,11 @@ fn close_open_paste(app: &mut App) {
         return;
     }
     app.paste_open = false;
-    if let Some(s) = app.selected_session_mut()
-        && s.bracketed_paste()
-    {
-        let _ = s.write_input(keys::PASTE_END);
+    for i in app.targets() {
+        let s = &mut app.sessions[i];
+        if s.bracketed_paste() {
+            let _ = s.write_input(keys::PASTE_END);
+        }
     }
 }
 

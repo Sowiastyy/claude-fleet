@@ -34,7 +34,7 @@
     { type: 'fleet_user', text: 'Go on, and run the tests.', ts: Date.now() - 37000 },
     { type: 'assistant', message: { content: [{ type: 'tool_use', id: 'w1', name: 'Write', input: { file_path: 'C:\\code\\smartwood-web\\src\\checkout\\total.test.ts', content: 'import { total } from "./total";\n\ntest("voucher after mattress surcharge", () => {\n  expect(total(cart, voucher)).toBe(1710);\n});' } }] } },
     { type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 'w1', content: 'File created' }] } },
-    { type: 'assistant', message: { content: [{ type: 'tool_use', id: 't3', name: 'Bash', input: { command: 'npm test -- checkout' } }] } },
+    { type: 'assistant', message: { content: [{ type: 'tool_use', id: 't3', name: 'Bash', input: { command: 'npm test -- checkout' } }, { type: 'tool_use', id: 'a1', name: 'Agent', input: { description: 'Check the other voucher call sites' } }] } },
   ];
   const limits = (h, d) => ({ session: { pct: h, resetsInSecs: 5640, expired: false }, weekly: { pct: d, resetsInSecs: 518400, expired: false }, fetchedAgoSecs: 60 });
   const accounts = {
@@ -152,6 +152,7 @@
   };
   window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener: () => {} };
   const click = (sel, delay) => setTimeout(() => document.querySelector(sel)?.click(), delay);
+  if (q.get('grid')) setTimeout(() => window.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyW', key: 'w', altKey: true })), 800);
   if (q.get('open')) setTimeout(() => document.querySelectorAll('.session-btn')[Number(q.get('open')) - 1]?.click(), 800);
   if (q.get('type')) {
     setTimeout(() => {
