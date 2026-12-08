@@ -237,6 +237,8 @@ pub struct Restore {
     /// Set when the session was a Big Brother: the scope it watched, as
     /// `Scope::name` writes it.
     pub watch: Option<String>,
+    /// The account it ran as, by uuid; `None` for `~/.claude` as it is.
+    pub account: Option<String>,
 }
 
 impl Restore {
@@ -246,6 +248,7 @@ impl Restore {
             session,
             group: None,
             watch: None,
+            account: None,
         }
     }
 }
@@ -260,16 +263,18 @@ pub fn write_restore(items: &[Restore]) {
     let body: String = items
         .iter()
         .map(|r| {
-            // A session in a group, or a Big Brother, adds two more fields:
-            // the group and the scope watched, either empty when not wanted.
-            let tagged = r.group.is_some() || r.watch.is_some();
+            // A session in a group, a Big Brother or one on an account of its
+            // own adds three more fields: the group, the scope watched and the
+            // account, each empty when not wanted.
+            let tagged = r.group.is_some() || r.watch.is_some() || r.account.is_some();
             match (&r.session, tagged) {
                 (id, true) => format!(
-                    "{}\t{}\t{}\t{}\n",
+                    "{}\t{}\t{}\t{}\t{}\n",
                     id.as_deref().unwrap_or_default(),
                     r.cwd.display(),
                     r.group.map(String::from).unwrap_or_default(),
                     r.watch.as_deref().unwrap_or_default(),
+                    r.account.as_deref().unwrap_or_default(),
                 ),
                 (Some(id), false) => format!("{id}\t{}\n", r.cwd.display()),
                 (None, false) => format!("{}\n", r.cwd.display()),
@@ -298,11 +303,15 @@ pub fn take_restore() -> Vec<Restore> {
         .map(|line| {
             let fields: Vec<&str> = line.split('\t').collect();
             match fields.as_slice() {
-                [id, cwd, group, watch, ..] => {
+                [id, cwd, group, watch, rest @ ..] => {
                     let mut r =
                         Restore::new(PathBuf::from(cwd), (!id.is_empty()).then(|| id.to_string()));
                     r.group = group.chars().next();
                     r.watch = (!watch.is_empty()).then(|| watch.to_string());
+                    r.account = rest
+                        .first()
+                        .filter(|a| !a.is_empty())
+                        .map(|a| a.to_string());
                     r
                 }
                 [id, cwd, ..] => Restore::new(PathBuf::from(cwd), Some(id.to_string())),
@@ -382,16 +391,25 @@ mod tests {
         grouped.group = Some('a');
         let mut watcher = Restore::new(dir.clone(), Some("bb-1".into()));
         watcher.watch = Some("*".into());
+        let mut elsewhere = Restore::new(dir.clone(), Some("def-456".into()));
+        elsewhere.account = Some("1b2c-uuid".into());
         let items = vec![
             Restore::new(dir.clone(), Some("abc-123".into())),
             Restore::new(dir.clone(), None),
             grouped,
             watcher,
+            elsewhere,
         ];
         write_restore(&items);
         assert_eq!(take_restore(), items);
         // Gone now: the list describes one restart, not every later start.
         assert!(take_restore().is_empty());
+
+        // A tagged line from before accounts has four fields.
+        fs::write(&file, format!("x\t{}\ta\t\n", dir.display())).unwrap();
+        let mut old = Restore::new(dir.clone(), Some("x".into()));
+        old.group = Some('a');
+        assert_eq!(take_restore(), vec![old]);
 
         // A list written by an older fleet is a plain directory per line.
         fs::write(&file, format!("{}\n", dir.display())).unwrap();

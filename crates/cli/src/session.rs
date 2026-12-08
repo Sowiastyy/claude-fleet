@@ -151,6 +151,10 @@ pub struct PtySession {
     /// A plain command shell rather than `claude`: it never registers, has
     /// no conversation to resume and no prompt box to type a prompt into.
     pub shell: bool,
+    /// The account its `claude` runs as, from that account's own config dir
+    /// (`CLAUDE_CONFIG_DIR`, see `Accounts::config_dir_for`), so signing in as
+    /// someone else leaves it alone. Empty: `~/.claude` as it was at start.
+    pub account: String,
     pub parser: Arc<RwLock<vt100::Parser>>,
     pub child_pid: Option<u32>,
     pub started: Instant,
@@ -305,6 +309,7 @@ impl PtySession {
             watch: None,
             cwd,
             shell,
+            account: String::new(),
             parser,
             child_pid,
             started: Instant::now(),

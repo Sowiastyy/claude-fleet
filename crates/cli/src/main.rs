@@ -1289,6 +1289,12 @@ fn handle_accounts(app: &mut App, key: KeyEvent) {
         KeyCode::Down => app.move_account_cursor(1),
         KeyCode::Enter => app.choose_account(true),
         KeyCode::Char('s') => app.choose_account(false),
+        KeyCode::Char('m') => app.move_selected_to_account(),
+        KeyCode::Char('o') => {
+            if let Err(e) = app.open_session_as_account() {
+                app.notify(format!("{e:#}"));
+            }
+        }
         KeyCode::Char('n') => app.add_account(),
         KeyCode::Char('d') => app.forget_account(),
         KeyCode::Char('r') => {
@@ -1497,6 +1503,7 @@ fn handle_click(app: &mut App, m: MouseEvent) {
                     if p.cursor != i {
                         p.confirm = false;
                         p.forget = false;
+                        p.moving = false;
                     }
                     p.cursor = i;
                 }
@@ -1741,6 +1748,11 @@ fn handle_form(app: &mut App, key: KeyEvent) -> Result<()> {
         if form.kind == SpawnKind::Remote {
             app.load_repos();
         }
+        return Ok(());
+    }
+    // Ctrl+A: the account it runs as, for any kind.
+    if key.code == KeyCode::Char('a') && ctrl {
+        app.cycle_form_account();
         return Ok(());
     }
     // Remote picks a repository: typing filters them, the arrows move.

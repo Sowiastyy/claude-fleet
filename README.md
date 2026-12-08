@@ -1012,27 +1012,31 @@ accent_dim = "#8A4C36"   # the empty part of the bar
 
 The top row of the list is the account new sessions run as. `a` (or a click
 on it) drops down every account saved on this machine, each with the limits
-last seen for it, so the one with room left is easy to spot:
+last seen for it and how many sessions run on it, so the one with room left
+is easy to spot:
 
 ```
 ╭ CLAUDE FLEET ────────────────────╮
 │ ● me@example.com        +1 pro ▴ │
 ╭ ACCOUNTS 2 ──────────────────────╮
-│   ● me@example.com        in use │
+│   ● me@example.com      in use · 2 │
 │   5h ██████░ 91%  7d ▍░░░░░░  7% │
-│ ▸ ○ work@example.com         max │
+│ ▸ ○ work@example.com   1 running │
 │   5h ░░░░░░░  0%  7d ████▍░░ 64% │
 │   + add account           /login │
 │──────────────────────────────────│
 │ enter hotswap  s leave sessions  │
+│ o new session as it  m move sel… │
 │ n add  d forget  esc close       │
 ╰──────────────────────────────────╯
 ```
 
 | key | does |
 |---|---|
-| `enter` | **hotswap**: sign in as that account and start every running session again as it, each in its own slot with its name, group and conversation (`--resume`) |
-| `s` | sign in as it for new sessions only; the running ones stay on the old account until they are restarted |
+| `enter` | **hotswap**: sign in as that account and start the sessions on the old one again as it, each in its own slot with its name, group and conversation (`--resume`); sessions put on another account on purpose stay there |
+| `s` | sign in as it for new sessions only; the running ones go on as the account they run as |
+| `o` | a new session as that account, next to the ones on other accounts |
+| `m` | move the selected session to that account, with its conversation (asks again when it is mid-turn) |
 | `n` | add an account: a new session opens with `/login` typed in |
 | `d` | forget the account under the cursor (twice, to be sure) |
 | `r` | refresh the limits now |
@@ -1041,6 +1045,23 @@ last seen for it, so the one with room left is easy to spot:
 A `0%` with its label lit means that window has reset since the numbers were
 read. Enter with sessions in the middle of a turn asks again first, since
 moving them cuts the turn off.
+
+### Several accounts at once
+
+Every session runs as an account of its own, so two sessions side by side can
+spend two different accounts' limits. The new-session dialog has an `as:`
+line, the account signed in to start with: `ctrl+a` moves it on to the next
+saved account, with that account's `5h`/`7d` numbers beside it. `o` in the
+dropdown does the same in one key, in the selected session's directory.
+
+Once the fleet runs on more than one account, each card and pane border says
+which, as `@name` (the part of the email before the `@`), one colour per
+account. A session on the account signed in shows nothing while it is the
+only account in play.
+
+A restart brings each session back on the account it ran as. One whose
+account was forgotten or has to log in again comes back as the account signed
+in.
 
 **How it works.** What Claude Code is signed in as lives in two places: the
 OAuth tokens (`claudeAiOauth` in `~/.claude/.credentials.json`, or the login
@@ -1066,6 +1087,22 @@ after a switch it is blank until the refresh the switch asks for comes back.
 A running `claude` reads its tokens once, at start, which is why a hotswap
 restarts the sessions instead of telling them. Sessions started outside fleet
 can't be restarted that way and stay on the account they started with.
+
+A session on the account signed in runs from `~/.claude`, as always. One on
+any other account runs with `CLAUDE_CONFIG_DIR` set to that account's own
+home, `~/.claude/fleet-accounts/<account-uuid>/`. The home holds its own
+`.credentials.json` and `.claude.json`. Everything else in it is a link back
+to `~/.claude` (a junction for a folder and a hard link for a file on Windows,
+a symlink elsewhere), so transcripts, the session registry, settings and
+history stay shared, and the list, `c` and the git panel see every session
+whatever account it is on. A token one home refreshes is carried to the
+account's profile, and to `~/.claude` when it is the account signed in, before
+anyone else needs it. Signing in as someone else rewrites `~/.claude` only, so
+a session in its home goes on as before. The home's `.claude.json` is made
+again from `~/.claude.json` at every start, though: what a session there
+changes in it (a theme, an MCP server added from inside it) does not last.
+That is why only sessions on another account go there. `/login` from `n` runs
+in `~/.claude` itself, since that is where a new account is noticed.
 
 The profiles hold live tokens, with the same protection as Claude Code's own
 credentials file: owner-only on macOS and Linux, your user profile on Windows.

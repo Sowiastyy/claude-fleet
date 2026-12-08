@@ -398,6 +398,13 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
                     ),
                     _ => Span::raw(""),
                 },
+                match app.account_tag(i) {
+                    Some(tag) => Span::styled(
+                        format!("@{tag} "),
+                        Style::default().fg(account_color(app, &s.account)),
+                    ),
+                    None => Span::raw(""),
+                },
                 match &s.watch {
                     Some(w) => Span::styled(
                         match w.scope {
@@ -773,10 +780,12 @@ fn draw_accounts(f: &mut Frame, app: &mut App, sidebar: Rect) {
         } else {
             ("\u{25cb}", theme::muted())
         };
-        let tag = if is_current {
-            "in use".to_string()
-        } else {
-            a.plan.clone()
+        let running = app.sessions_on(&a.uuid);
+        let tag = match (is_current, running) {
+            (true, 0) => "in use".to_string(),
+            (true, n) => format!("in use \u{b7} {n}"),
+            (false, 0) => a.plan.clone(),
+            (false, n) => format!("{n} running"),
         };
         let org = if a.org.is_empty() {
             String::new()
@@ -881,6 +890,18 @@ fn draw_accounts(f: &mut Frame, app: &mut App, sidebar: Rect) {
             format!(" d again forgets {}", truncate(&email, inner.saturating_sub(18))),
             Style::default().fg(theme::dead()).bold(),
         )));
+    } else if picker.moving {
+        let label = app
+            .selected_session()
+            .map(|s| s.label.clone())
+            .unwrap_or_default();
+        lines.push(Line::from(Span::styled(
+            format!(
+                " {} mid-turn \u{2014} m again cuts in",
+                truncate(&label, inner.saturating_sub(24))
+            ),
+            Style::default().fg(theme::busy()).bold(),
+        )));
     } else if picker.confirm {
         let busy = app.account_bound_busy();
         lines.push(Line::from(Span::styled(
@@ -907,6 +928,13 @@ fn draw_accounts(f: &mut Frame, app: &mut App, sidebar: Rect) {
         say(" hotswap  ".into()),
         key("s"),
         say(" leave sessions".into()),
+    ]));
+    lines.push(Line::from(vec![
+        Span::raw(" "),
+        key("o"),
+        say(" new session as it  ".into()),
+        key("m"),
+        say(" move selected".into()),
     ]));
     lines.push(Line::from(vec![
         Span::raw(" "),
@@ -1271,6 +1299,12 @@ fn draw_session(f: &mut Frame, app: &App, tile: &Tile) {
         format!(" {} ", session.label),
         Style::default().fg(theme::text()).bold(),
     ));
+    if let Some(tag) = app.account_tag(idx) {
+        title.push(Span::styled(
+            format!("@{tag} "),
+            Style::default().fg(account_color(app, &session.account)),
+        ));
+    }
     if let Some(w) = boss {
         title.push(Span::styled(
             match w.scope {
@@ -2941,6 +2975,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             ("right", "enter dir"),
             ("left", "parent"),
             ("ctrl+r", "local/remote/teleport"),
+            ("ctrl+a", "account"),
             ("esc", "cancel"),
         ],
         Mode::Help => vec![("any key", "close")],
@@ -2950,6 +2985,8 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         Mode::Accounts => vec![
             ("enter", "hotswap"),
             ("s", "switch, leave sessions"),
+            ("o", "new session as it"),
+            ("m", "move selected"),
             ("n", "add"),
             ("d", "forget"),
             ("r", "limits"),
@@ -3063,11 +3100,11 @@ fn draw_new_session(f: &mut Frame, app: &App) {
     } else {
         form.subdirs.len() as u16 + 2
     };
-    let height = (form.recent.len() as u16).min(12) + subdir_rows + 9;
+    let height = (form.recent.len() as u16).min(12) + subdir_rows + 9 + account_rows(app);
     let area = centered(70, height, f.area());
     f.render_widget(Clear, area);
 
-    let mut lines = kind_lines(form);
+    let mut lines = kind_lines(app, form);
     lines.extend([
         Line::from(Span::styled(
             " working directory:",
@@ -3161,9 +3198,15 @@ fn draw_new_session(f: &mut Frame, app: &App) {
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
-/// The run-kind switch at the top of the new-session dialog, and what the
-/// picked kind does.
-fn kind_lines(form: &NewSessionForm) -> Vec<Line<'static>> {
+/// The rows the account line takes in the new-session dialog: none while
+/// there is no saved account to pick from.
+fn account_rows(app: &App) -> u16 {
+    u16::from(!app.accounts.list.is_empty())
+}
+
+/// The run-kind switch at the top of the new-session dialog, what the picked
+/// kind does, and the account the session runs as.
+fn kind_lines(app: &App, form: &NewSessionForm) -> Vec<Line<'static>> {
     let mut kinds = vec![Span::styled(" run:  ", Style::default().fg(theme::muted()))];
     for k in SpawnKind::ALL {
         kinds.push(if k == form.kind {
@@ -3188,11 +3231,52 @@ fn kind_lines(form: &NewSessionForm) -> Vec<Line<'static>> {
         SpawnKind::Remote => " claude --cloud: new session on claude.ai/code for the repository",
         SpawnKind::Teleport => " claude --teleport: lists every remote session, pulls one here",
     };
-    vec![
+    let mut lines = vec![
         Line::from(kinds),
         Line::from(Span::styled(hint, Style::default().fg(theme::faint()))),
-        Line::from(""),
-    ]
+    ];
+    if account_rows(app) > 0 {
+        let account = app.accounts.list.iter().find(|a| a.uuid == form.account);
+        let mut row = vec![Span::styled(" as:   ", Style::default().fg(theme::muted()))];
+        match account {
+            Some(a) => {
+                row.push(Span::styled(
+                    a.email.clone(),
+                    Style::default().fg(account_color(app, &a.uuid)).bold(),
+                ));
+                // The limits it has left, so the one with room is picked.
+                let live = app
+                    .is_signed_in(&a.uuid)
+                    .then(|| app.usage.current.clone())
+                    .flatten();
+                let u = live.as_ref().or(a.usage.as_ref());
+                let pct = |w: &Option<usage::Window>| {
+                    w.as_ref()
+                        .map(|w| format!("{}%", if w.expired { 0 } else { w.pct }))
+                        .unwrap_or_else(|| "-".to_string())
+                };
+                if let Some(u) = u.filter(|u| u.session.is_some() || u.weekly.is_some()) {
+                    row.push(Span::styled(
+                        format!("  5h {}  7d {}", pct(&u.session), pct(&u.weekly)),
+                        Style::default().fg(theme::faint()),
+                    ));
+                }
+            }
+            None => row.push(Span::styled(
+                "~/.claude as it is",
+                Style::default().fg(theme::text()),
+            )),
+        }
+        if app.accounts.list.len() > 1 {
+            row.push(Span::styled(
+                "   ctrl+a switches",
+                Style::default().fg(theme::faint()),
+            ));
+        }
+        lines.push(Line::from(row));
+    }
+    lines.push(Line::from(""));
+    lines
 }
 
 /// How many repositories the remote form shows at once.
@@ -3202,10 +3286,10 @@ const REPO_ROWS: usize = 14;
 /// reach, filtered by what was typed.
 fn draw_remote_form(f: &mut Frame, app: &App, form: &NewSessionForm) {
     let repos = app.filtered_repos();
-    let area = centered(76, REPO_ROWS as u16 + 9, f.area());
+    let area = centered(76, REPO_ROWS as u16 + 9 + account_rows(app), f.area());
     f.render_widget(Clear, area);
 
-    let mut lines = kind_lines(form);
+    let mut lines = kind_lines(app, form);
     lines.push(Line::from(vec![
         Span::styled(" repository: ", Style::default().fg(theme::muted())),
         Span::styled(
@@ -3664,6 +3748,14 @@ fn draw_help(f: &mut Frame) {
 }
 
 /// A colour per group letter, so a group reads as one at a glance.
+/// A colour per saved account, in the order they are listed, so the cards
+/// of one account read as one.
+fn account_color(app: &App, uuid: &str) -> Color {
+    let palette = [theme::ask(), theme::accent(), theme::idle(), theme::busy()];
+    let at = app.accounts.list.iter().position(|a| a.uuid == uuid);
+    at.map_or(theme::muted(), |i| palette[i % palette.len()])
+}
+
 fn group_color(g: char) -> Color {
     let palette = [
         theme::accent(),

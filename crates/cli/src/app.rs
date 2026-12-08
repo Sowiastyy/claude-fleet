@@ -218,6 +218,9 @@ pub struct AccountPicker {
     /// Enter was pressed once with sessions in the middle of a turn, which
     /// moving them over would cut off; the next Enter goes ahead.
     pub confirm: bool,
+    /// `m` was pressed once on a selected session in the middle of a turn;
+    /// the next `m` moves it anyway.
+    pub moving: bool,
     /// `d` was pressed once on the account under the cursor.
     pub forget: bool,
 }
@@ -329,6 +332,9 @@ pub struct NewSessionForm {
     pub input: String,
     /// Local, a new remote session, or a remote one teleported here.
     pub kind: SpawnKind,
+    /// The account the session runs as, by uuid; `ctrl+a` moves it on.
+    /// Empty: `~/.claude` as it is.
+    pub account: String,
     /// In remote mode typing filters the repositories rather than editing the
     /// path, and the arrows move over them.
     pub repo_filter: String,
@@ -347,10 +353,11 @@ pub struct NewSessionForm {
 const SUBDIR_LIMIT: usize = 10;
 
 impl NewSessionForm {
-    fn new(default_cwd: &std::path::Path) -> Self {
+    fn new(default_cwd: &std::path::Path, account: String) -> Self {
         let mut form = Self {
             input: default_cwd.display().to_string(),
             kind: SpawnKind::Local,
+            account,
             repo_filter: String::new(),
             repo_cursor: 0,
             subdirs: Vec::new(),
@@ -583,6 +590,8 @@ pub struct App {
     /// where the clone or pull reports back.
     pub cloning: Option<String>,
     clone_rx: Option<mpsc::Receiver<Result<PathBuf, String>>>,
+    /// The account the remote session waiting on that clone runs as.
+    clone_account: String,
     /// Where the panel drew what a click can press, for the mouse handler.
     pub git_hits: Vec<(ratatui::layout::Rect, GitHit)>,
     /// The socket Big Brothers reach the fleet on, opened with the first one.
@@ -761,6 +770,7 @@ impl App {
             repos_rx: None,
             cloning: None,
             clone_rx: None,
+            clone_account: String::new(),
             git_hits: Vec::new(),
             bb_server: None,
             bb_shim: None,
@@ -897,6 +907,13 @@ impl App {
     /// flags of `SpawnKind`. A session picked up where it was left is an
     /// ordinary session in every other respect.
     pub fn spawn_session_with(&mut self, cwd: PathBuf, args: &[String]) -> Result<()> {
+        let account = self.default_account();
+        self.spawn_session_as(cwd, args, &account)
+    }
+
+    /// `spawn_session_with`, as `account` (a uuid; empty for `~/.claude` as
+    /// it is) rather than the one signed in.
+    pub fn spawn_session_as(&mut self, cwd: PathBuf, args: &[String], account: &str) -> Result<()> {
         if !cwd.is_dir() {
             self.notify(format!("no such directory: {}", cwd.display()));
             return Ok(());
@@ -907,11 +924,24 @@ impl App {
             &self.voice,
             self.companion().is_some(),
         ));
-        let idx = self.spawn_raw(cwd, &args, &[], None)?;
+        let idx = match self.spawn_as(cwd, &args, &[], None, account) {
+            Ok(idx) => idx,
+            // An account that cannot be started as, or a PTY that would not
+            // open, is said on the status line. Handing it up would end the
+            // fleet, and every session in it, over one that never began.
+            Err(e) => {
+                self.notify(format!("{e:#}"));
+                return Ok(());
+            }
+        };
         let label = self.sessions[idx].label.clone();
         self.selected = idx;
         self.mode = Mode::Focus;
-        self.notify(format!("started {label}"));
+        let account = self.sessions[idx].account.clone();
+        self.notify(match self.account_email(&account) {
+            Some(email) if !self.is_signed_in(&account) => format!("started {label} as {email}"),
+            _ => format!("started {label}"),
+        });
         Ok(())
     }
 
@@ -924,18 +954,100 @@ impl App {
         env: &[(String, String)],
         base: Option<String>,
     ) -> Result<usize> {
+        let account = self.default_account();
+        self.spawn_as(cwd, args, env, base, &account)
+    }
+
+    /// `spawn_raw` as `account`, so sessions on several accounts run side by
+    /// side. Empty: `~/.claude` as it is.
+    ///
+    /// The account signed in runs from `~/.claude`, as every session did
+    /// before. Any other one runs from that account's own config dir (see
+    /// `Accounts::config_dir_for`), which stays that account whoever signs in
+    /// later. Only those that need it go there: what a session writes to its
+    /// home's `.claude.json` (a theme, an MCP server added from inside it)
+    /// does not find its way back to `~/.claude.json`.
+    fn spawn_as(
+        &mut self,
+        cwd: PathBuf,
+        args: &[String],
+        env: &[(String, String)],
+        base: Option<String>,
+        account: &str,
+    ) -> Result<usize> {
+        let mut env = env.to_vec();
+        if !account.is_empty() && !self.is_signed_in(account) {
+            match self.accounts.config_dir_for(account) {
+                Ok(home) => env.push(("CLAUDE_CONFIG_DIR".to_string(), home.display().to_string())),
+                Err(e) => {
+                    let who = self.account_email(account).unwrap_or("a forgotten account");
+                    return Err(e.context(format!("could not start as {who}")));
+                }
+            }
+        }
+        let account = account.to_string();
         let label = self.free_label(&cwd, base);
-        let session = PtySession::spawn_with_env(
+        let mut session = PtySession::spawn_with_env(
             label,
             cwd,
             self.pane_rows.max(4),
             self.pane_cols.max(20),
             Arc::new(AtomicBool::new(true)),
             args,
-            env,
+            &env,
         )?;
+        session.account = account;
         self.sessions.push(session);
         Ok(self.sessions.len() - 1)
+    }
+
+    /// The account new sessions run as: the one signed in, or `~/.claude` as
+    /// it is when there is no saved account to speak of.
+    pub fn default_account(&self) -> String {
+        self.accounts.current.clone().unwrap_or_default()
+    }
+
+    /// Whether `uuid` is the account signed in in `~/.claude`.
+    pub fn is_signed_in(&self, uuid: &str) -> bool {
+        self.accounts.current.as_deref() == Some(uuid)
+    }
+
+    /// The email of a saved account.
+    pub fn account_email(&self, uuid: &str) -> Option<&str> {
+        self.accounts
+            .list
+            .iter()
+            .find(|a| a.uuid == uuid)
+            .map(|a| a.email.as_str())
+    }
+
+    /// The live Claude sessions of ours running as `uuid`.
+    pub fn sessions_on(&self, uuid: &str) -> usize {
+        self.sessions
+            .iter()
+            .filter(|s| s.is_alive() && !s.shell && s.account == uuid)
+            .count()
+    }
+
+    /// A short name for the account a session runs as, for its card: shown
+    /// once the fleet runs on more than one account, or when the session is
+    /// on one other than the account signed in.
+    pub fn account_tag(&self, idx: usize) -> Option<String> {
+        let s = self.sessions.get(idx)?;
+        if s.shell || s.account.is_empty() {
+            return None;
+        }
+        let mixed = self
+            .sessions
+            .iter()
+            .filter(|o| o.is_alive() && !o.shell && !o.account.is_empty())
+            .any(|o| o.account != s.account);
+        if !mixed && self.is_signed_in(&s.account) {
+            return None;
+        }
+        let email = self.account_email(&s.account)?;
+        let name = email.split('@').next().unwrap_or(email);
+        Some(crate::ui::truncate(name, 10))
     }
 
     /// `base`, or `base-2` and on when it is taken; with no base, a name
@@ -1150,6 +1262,7 @@ impl App {
                 let mut r = supervise::Restore::new(s.cwd.clone(), ids[i].clone());
                 r.group = s.group;
                 r.watch = s.watch.as_ref().map(|w| w.scope.name());
+                r.account = (!s.account.is_empty()).then(|| s.account.clone());
                 (i, r)
             })
             .collect()
@@ -1183,31 +1296,46 @@ impl App {
             p.cursor = (p.cursor as isize + delta).rem_euclid(rows) as usize;
             p.confirm = false;
             p.forget = false;
+            p.moving = false;
         }
     }
 
-    /// The sessions whose `claude` holds the signed-in account's tokens in
-    /// memory: every live one of ours but the shells.
+    /// The sessions a hotswap moves: the live ones of ours on the account
+    /// signed in, or on `~/.claude` as it is. One started on another account
+    /// on purpose stays where it was put.
     pub fn account_bound(&self) -> Vec<usize> {
+        let current = self.default_account();
         self.sessions
             .iter()
             .enumerate()
             .filter(|(_, s)| s.is_alive() && !s.shell)
+            .filter(|(_, s)| s.account.is_empty() || s.account == current)
             .map(|(i, _)| i)
             .collect()
     }
 
     /// How many of those are in the middle of a turn.
     pub fn account_bound_busy(&self) -> usize {
-        self.account_bound()
-            .into_iter()
-            .filter(|&i| self.entry_for(i).is_some_and(|e| e.status == "busy"))
+        self.busy_among(&self.account_bound())
+    }
+
+    /// How many of `which` are in the middle of a turn.
+    fn busy_among(&self, which: &[usize]) -> usize {
+        which
+            .iter()
+            .filter(|&&i| self.entry_for(i).is_some_and(|e| e.status == "busy"))
             .count()
     }
 
+    /// The account under the dropdown's cursor, if it is on one.
+    fn picked_account(&self) -> Option<accounts::Account> {
+        let p = self.account_picker.as_ref()?;
+        self.accounts.list.get(p.cursor).cloned()
+    }
+
     /// Act on the row under the dropdown's cursor: switch to that account —
-    /// carrying the running sessions over with their conversations when
-    /// `carry` — or start adding one.
+    /// carrying the sessions on the old one over with their conversations
+    /// when `carry` — or start adding one.
     pub fn choose_account(&mut self, carry: bool) {
         let Some(p) = self.account_picker.as_ref() else {
             return;
@@ -1217,15 +1345,17 @@ impl App {
             self.add_account();
             return;
         };
-        if self.accounts.current.as_deref() == Some(account.uuid.as_str()) {
+        if self.is_signed_in(&account.uuid) {
             self.close_accounts();
             self.notify(format!("already signed in as {}", account.email));
             return;
         }
-        if carry && self.account_bound_busy() > 0 && !confirmed {
+        let bound = self.account_bound();
+        if carry && self.busy_among(&bound) > 0 && !confirmed {
             if let Some(p) = self.account_picker.as_mut() {
                 p.confirm = true;
                 p.forget = false;
+                p.moving = false;
             }
             return;
         }
@@ -1240,8 +1370,11 @@ impl App {
             }
         };
         self.close_accounts();
-        let left = self.account_bound().len();
-        let moved = if carry { self.carry_sessions_over() } else { 0 };
+        let moved = if carry {
+            self.move_sessions(&bound, &account.uuid)
+        } else {
+            0
+        };
         // The footer was showing the old account's limits; it goes blank until
         // the new account's are fetched, which is now.
         self.usage.refresh();
@@ -1252,6 +1385,7 @@ impl App {
             ""
         };
         let plural = |n: usize| if n == 1 { "" } else { "s" };
+        let left = bound.len();
         self.notify(if carry && moved > 0 {
             format!(
                 "signed in as {email}, {moved} session{} moved over, conversations kept{tail}",
@@ -1259,28 +1393,91 @@ impl App {
             )
         } else if !carry && left > 0 {
             format!(
-                "signed in as {email} for new sessions; {left} running stay on the old one{tail}"
+                "signed in as {email} for new sessions; {left} running keep their account{tail}"
             )
         } else {
             format!("signed in as {email}{tail}")
         });
     }
 
-    /// Start every live session of ours again as the account now signed in,
-    /// each in its own slot, with its conversation, name and group.
+    /// `m` in the dropdown: the selected session goes on running as the
+    /// account under the cursor, with its conversation. Asks again first when
+    /// it is in the middle of a turn, which the move cuts off.
+    pub fn move_selected_to_account(&mut self) {
+        let Some(account) = self.picked_account() else {
+            return;
+        };
+        let idx = self.selected;
+        let Some(s) = self.sessions.get(idx) else {
+            self.notify("no session selected to move");
+            return;
+        };
+        if !s.is_alive() || s.shell {
+            self.notify(format!("{} is not a running Claude session", s.label));
+            return;
+        }
+        let label = s.label.clone();
+        if s.account == account.uuid {
+            self.notify(format!("{label} already runs as {}", account.email));
+            return;
+        }
+        let confirmed = self.account_picker.as_ref().is_some_and(|p| p.moving);
+        if self.busy_among(&[idx]) > 0 && !confirmed {
+            if let Some(p) = self.account_picker.as_mut() {
+                p.moving = true;
+                p.confirm = false;
+                p.forget = false;
+            }
+            return;
+        }
+        self.close_accounts();
+        if self.move_sessions(&[idx], &account.uuid) > 0 {
+            self.notify(format!(
+                "{label} runs as {} now, conversation kept",
+                account.email
+            ));
+        }
+    }
+
+    /// `o` in the dropdown: a new session as the account under the cursor,
+    /// next to the ones on other accounts.
+    pub fn open_session_as_account(&mut self) -> Result<()> {
+        let Some(account) = self.picked_account() else {
+            self.add_account();
+            return Ok(());
+        };
+        self.close_accounts();
+        let cwd = self.default_cwd();
+        self.spawn_session_as(cwd, &[], &account.uuid)
+    }
+
+    /// Start the sessions at `which` again as `to`, each in its own slot,
+    /// with its conversation, name and group.
     ///
     /// A running `claude` read its tokens at start and keeps them; there is no
     /// telling it to read them again. So the process goes and a new one takes
     /// its place with `--resume` — the same move a fleet restart makes, minus
     /// the restart.
-    fn carry_sessions_over(&mut self) -> usize {
+    fn move_sessions(&mut self, which: &[usize], to: &str) -> usize {
+        // Nothing is killed for an account that cannot be started as.
+        if !to.is_empty()
+            && !self.is_signed_in(to)
+            && let Err(e) = self.accounts.config_dir_for(to)
+        {
+            let who = self.account_email(to).unwrap_or("a forgotten account");
+            self.notify(format!("could not start as {who}: {e:#}"));
+            return 0;
+        }
         let mut moved = 0;
         for (i, r) in self.restore_items() {
+            if !which.contains(&i) {
+                continue;
+            }
             let label = self.sessions[i].label.clone();
             let group = self.sessions[i].group;
             self.sessions[i].kill();
             let spawned = match r.watch.as_deref().and_then(Scope::parse) {
-                Some(scope) => self.start_big_brother(scope, r.cwd, r.session, false),
+                Some(scope) => self.start_big_brother(scope, r.cwd, r.session, false, to),
                 None => {
                     let mut args = match r.session {
                         Some(id) => vec!["--resume".to_string(), id],
@@ -1290,7 +1487,7 @@ impl App {
                         &self.voice,
                         self.companion().is_some(),
                     ));
-                    self.spawn_raw(r.cwd, &args, &[], None).map(Some)
+                    self.spawn_as(r.cwd, &args, &[], None, to).map(Some)
                 }
             };
             match spawned {
@@ -1308,11 +1505,13 @@ impl App {
         }
         // The companion has no conversation worth keeping; a fresh one as the
         // new account does the same job.
-        if let Some(i) = self.companion() {
+        if let Some(i) = self.companion().filter(|i| which.contains(i)) {
             self.sessions[i].kill();
-            if let Ok(Some(idx)) = self.start_companion() {
+            let cwd = self.launch_cwd.clone();
+            if let Ok(Some(idx)) = self.start_big_brother(Scope::All, cwd, None, true, to) {
                 let s = self.sessions.remove(idx);
                 self.sessions[i] = s;
+                moved += 1;
             }
         }
         self.dirty.store(true, Ordering::Relaxed);
@@ -1330,7 +1529,9 @@ impl App {
         }
         let cwd = self.default_cwd();
         let before = self.sessions.len();
-        if let Err(e) = self.spawn_session(cwd) {
+        // In `~/.claude` itself, not an account's home: that is where a new
+        // login is noticed and made a profile.
+        if let Err(e) = self.spawn_session_as(cwd, &[], "") {
             self.notify(format!("could not start a session: {e:#}"));
             return;
         }
@@ -1352,6 +1553,7 @@ impl App {
         if !p.forget {
             p.forget = true;
             p.confirm = false;
+            p.moving = false;
             return;
         }
         p.forget = false;
@@ -1989,19 +2191,35 @@ impl App {
     pub fn restore_sessions(&mut self, items: Vec<supervise::Restore>) -> Result<()> {
         let mut resumed = 0;
         for item in items {
+            // Back on the account it ran as; on the one signed in when that
+            // one can no longer be started as.
+            let account = match item.account {
+                Some(a)
+                    if self
+                        .accounts
+                        .list
+                        .iter()
+                        .any(|x| x.uuid == a && !x.needs_login)
+                        && (self.is_signed_in(&a) || self.accounts.config_dir_for(&a).is_ok()) =>
+                {
+                    a
+                }
+                _ => self.default_account(),
+            };
             if let Some(scope) = item.watch.as_deref().and_then(Scope::parse) {
                 resumed += usize::from(item.session.is_some());
-                self.start_big_brother(scope, item.cwd, item.session, false)?;
+                self.start_big_brother(scope, item.cwd, item.session, false, &account)?;
                 continue;
             }
             let before = self.sessions.len();
-            match item.session {
+            let args = match item.session {
                 Some(id) => {
-                    self.spawn_session_with(item.cwd, &["--resume".to_string(), id])?;
                     resumed += 1;
+                    vec!["--resume".to_string(), id]
                 }
-                None => self.spawn_session(item.cwd)?,
-            }
+                None => Vec::new(),
+            };
+            self.spawn_session_as(item.cwd, &args, &account)?;
             if self.sessions.len() > before
                 && let Some(s) = self.sessions.last_mut()
             {
@@ -2065,9 +2283,10 @@ impl App {
     pub fn request_spawn(&mut self, cwd: PathBuf) -> Result<()> {
         if cwd.is_dir() {
             let kind = self.form_kind();
+            let account = self.form_account();
             self.form = None;
             self.mode = Mode::Nav;
-            return self.spawn_session_kind(cwd, kind);
+            return self.spawn_session_kind(cwd, kind, &account);
         }
         if cwd.exists() {
             self.notify(format!("not a directory: {}", cwd.display()));
@@ -2109,16 +2328,46 @@ impl App {
             return Ok(());
         }
         let kind = self.form_kind();
+        let account = self.form_account();
         self.form = None;
         self.mode = Mode::Nav;
         // `spawn_session` reports the session it started; saying "utworzono"
         // here would only be overwritten by it a moment later.
-        self.spawn_session_kind(path, kind)
+        self.spawn_session_kind(path, kind, &account)
     }
 
     /// The kind picked in the open form; local when there is none.
     fn form_kind(&self) -> SpawnKind {
         self.form.as_ref().map_or(SpawnKind::Local, |f| f.kind)
+    }
+
+    /// The account picked in the open form; the one signed in when there is
+    /// none.
+    fn form_account(&self) -> String {
+        self.form
+            .as_ref()
+            .map_or_else(|| self.default_account(), |f| f.account.clone())
+    }
+
+    /// `ctrl+a` in the new-session form: the next saved account, round to
+    /// the first. One that has to log in again is passed over.
+    pub fn cycle_form_account(&mut self) {
+        let usable: Vec<String> = self
+            .accounts
+            .list
+            .iter()
+            .filter(|a| !a.needs_login)
+            .map(|a| a.uuid.clone())
+            .collect();
+        let Some(form) = self.form.as_mut() else {
+            return;
+        };
+        if usable.is_empty() {
+            self.notify("no saved account to pick — a in the list adds one");
+            return;
+        }
+        let at = usable.iter().position(|u| *u == form.account);
+        form.account = usable[at.map_or(0, |i| (i + 1) % usable.len())].clone();
     }
 
     /// List the repositories on a thread, unless a list is there or coming.
@@ -2170,6 +2419,7 @@ impl App {
                 .unwrap_or_default();
             return self.request_spawn(path);
         };
+        self.clone_account = self.form_account();
         self.form = None;
         self.mode = Mode::Nav;
         let (tx, rx) = mpsc::channel();
@@ -2215,7 +2465,8 @@ impl App {
                     {
                         r.local.get_or_insert(dir.clone());
                     }
-                    if let Err(e) = self.spawn_session_kind(dir, SpawnKind::Remote) {
+                    let account = std::mem::take(&mut self.clone_account);
+                    if let Err(e) = self.spawn_session_kind(dir, SpawnKind::Remote, &account) {
                         self.notify(format!("{name}: {e}"));
                     }
                 }
@@ -2225,11 +2476,16 @@ impl App {
     }
 
     /// Spawn a session of the given kind in `cwd`.
-    pub fn spawn_session_kind(&mut self, cwd: PathBuf, kind: SpawnKind) -> Result<()> {
+    pub fn spawn_session_kind(
+        &mut self,
+        cwd: PathBuf,
+        kind: SpawnKind,
+        account: &str,
+    ) -> Result<()> {
         if kind == SpawnKind::Local {
-            return self.spawn_session(cwd);
+            return self.spawn_session_as(cwd, &[], account);
         }
-        self.spawn_session_with(cwd, &kind.args())?;
+        self.spawn_session_as(cwd, &kind.args(), account)?;
         if let Some(s) = self.sessions.last() {
             let label = s.label.clone();
             self.notify(match kind {
@@ -2244,7 +2500,8 @@ impl App {
         // A fresh form means the earlier "create it?" question is void.
         self.pending_mkdir = None;
         let default = self.default_cwd();
-        self.form = Some(NewSessionForm::new(&default));
+        let account = self.default_account();
+        self.form = Some(NewSessionForm::new(&default, account));
         self.mode = Mode::NewSession;
     }
 
@@ -2389,7 +2646,8 @@ impl App {
             return Ok(());
         }
         let cwd = self.launch_cwd.clone();
-        if let Some(i) = self.start_big_brother(scope, cwd, None, false)? {
+        let account = self.default_account();
+        if let Some(i) = self.start_big_brother(scope, cwd, None, false, &account)? {
             self.selected = i;
             self.mode = Mode::Focus;
             self.notify(format!(
@@ -2412,7 +2670,8 @@ impl App {
     /// its index.
     pub fn start_companion(&mut self) -> Result<Option<usize>> {
         let cwd = self.launch_cwd.clone();
-        self.start_big_brother(Scope::All, cwd, None, true)
+        let account = self.default_account();
+        self.start_big_brother(Scope::All, cwd, None, true, &account)
     }
 
     /// Start a Big Brother, carrying on `resume` when given, or the voice's
@@ -2423,6 +2682,7 @@ impl App {
         cwd: PathBuf,
         resume: Option<String>,
         companion: bool,
+        account: &str,
     ) -> Result<Option<usize>> {
         if self.bb_server.is_none() {
             self.bb_server = Some(bigbrother::Server::start(Arc::clone(&self.dirty))?);
@@ -2453,7 +2713,7 @@ impl App {
             args.extend(bigbrother::claude_args(scope));
             scope.label()
         };
-        let idx = self.spawn_raw(cwd, &args, &env, Some(label))?;
+        let idx = self.spawn_as(cwd, &args, &env, Some(label), account)?;
         let s = &mut self.sessions[idx];
         s.watch = Some(bigbrother::Watch {
             scope,
