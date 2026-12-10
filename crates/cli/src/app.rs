@@ -67,9 +67,19 @@ const USAGE_REFRESH_MIN: Duration = Duration::from_secs(6 * 60);
 /// so the cache is not left to rot either.
 const USAGE_REFRESH_MAX: Duration = Duration::from_secs(30 * 60);
 
-/// How long a finished session's card stays on the list before the fleet drops
-/// it by itself is config, read fresh so an edit takes effect at once:
-/// `config::finished_ttl()`.
+// How long a finished session's card stays on the list before the fleet drops
+// it by itself is config, read fresh so an edit takes effect at once:
+// `config::finished_ttl()`.
+
+/// How long a session has to have been idle before a follow-up goes in. The
+/// registry can say idle for a moment between two steps of one turn, and a
+/// message typed into that moment would land in the middle of it.
+const FOLLOWUP_SETTLE: Duration = Duration::from_millis(1500);
+
+/// How long a follow-up that went in waits for the turn it starts to show as
+/// busy. A turn shorter than one look at the registry, a slash command say,
+/// never does; past this the next one is free to go.
+const FOLLOWUP_TURN_WAIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -107,6 +117,8 @@ pub enum Mode {
     Ide,
     /// The account dropdown at the top of the list is open.
     Accounts,
+    /// Typing a follow-up for a session: a message it gets once its turn ends.
+    FollowUp,
 }
 
 impl Mode {
@@ -328,6 +340,20 @@ impl SpawnKind {
     }
 }
 
+/// The follow-up dialog: what is being typed, and the ones already queued.
+pub struct FollowUpForm {
+    /// The session it is for, by `PtySession::uid`: indices move when a card
+    /// closes while the dialog is open.
+    pub uid: u64,
+    pub text: String,
+    /// A byte offset into `text`, as `msgedit` keeps it.
+    pub cursor: usize,
+    /// A queued follow-up under the cursor; `None` is the text box.
+    pub picked: Option<usize>,
+    /// Where the keyboard goes back to once the dialog closes.
+    pub back_to: Mode,
+}
+
 pub struct NewSessionForm {
     pub input: String,
     /// Local, a new remote session, or a remote one teleported here.
@@ -480,6 +506,8 @@ pub struct App {
     pub selected: usize,
     pub mode: Mode,
     pub form: Option<NewSessionForm>,
+    /// The follow-up dialog, while it is open.
+    pub followup: Option<FollowUpForm>,
     /// Path awaiting a yes/no on creating its directory.
     pub pending_mkdir: Option<PathBuf>,
     /// The resume list, while it is open.
@@ -717,6 +745,7 @@ impl App {
             selected: 0,
             mode: Mode::Nav,
             form: None,
+            followup: None,
             pending_mkdir: None,
             resume: None,
             branches: None,
@@ -1261,6 +1290,7 @@ impl App {
                 let s = &self.sessions[i];
                 let mut r = supervise::Restore::new(s.cwd.clone(), ids[i].clone());
                 r.group = s.group;
+                r.followups = s.followups.iter().cloned().collect();
                 r.watch = s.watch.as_ref().map(|w| w.scope.name());
                 r.account = (!s.account.is_empty()).then(|| s.account.clone());
                 (i, r)
@@ -1475,6 +1505,7 @@ impl App {
             }
             let label = self.sessions[i].label.clone();
             let group = self.sessions[i].group;
+            let followups = std::mem::take(&mut self.sessions[i].followups);
             self.sessions[i].kill();
             let spawned = match r.watch.as_deref().and_then(Scope::parse) {
                 Some(scope) => self.start_big_brother(scope, r.cwd, r.session, false, to),
@@ -1495,6 +1526,7 @@ impl App {
                     let mut s = self.sessions.remove(idx);
                     s.label = label;
                     s.group = group;
+                    s.followups = followups;
                     // Dropping the old one reaps what `kill` started.
                     self.sessions[i] = s;
                     moved += 1;
@@ -2224,6 +2256,7 @@ impl App {
                 && let Some(s) = self.sessions.last_mut()
             {
                 s.group = item.group;
+                s.followups = item.followups.into();
             }
         }
         if !self.sessions.is_empty() {
@@ -2267,6 +2300,174 @@ impl App {
         self.notify(format!(
             "{label}: \"{prompt}\" is in the prompt — enter sends it"
         ));
+    }
+
+    /// `l`: the follow-up dialog for the selected session, where a message is
+    /// queued for it to get once its turn ends.
+    pub fn open_followup(&mut self) {
+        let Some(s) = self.sessions.get(self.selected) else {
+            self.notify("no session selected — n starts one");
+            return;
+        };
+        let (label, uid) = (s.label.clone(), s.uid);
+        if !s.is_alive() {
+            self.notify(format!("{label} has finished — nothing to follow up"));
+            return;
+        }
+        if s.shell {
+            self.notify(format!("{label} is a shell, not a Claude session"));
+            return;
+        }
+        self.followup = Some(FollowUpForm {
+            uid,
+            text: String::new(),
+            cursor: 0,
+            picked: None,
+            back_to: self.mode,
+        });
+        self.mode = Mode::FollowUp;
+    }
+
+    /// The index of the session the follow-up dialog is for, while it lives.
+    pub fn followup_target(&self) -> Option<usize> {
+        let uid = self.followup.as_ref()?.uid;
+        self.sessions.iter().position(|s| s.uid == uid)
+    }
+
+    pub fn close_followup(&mut self) {
+        let back = self.followup.take().map_or(Mode::Nav, |f| f.back_to);
+        // A pane that finished meanwhile has nowhere to type.
+        let dead = !self.selected_session().is_some_and(|s| s.is_alive());
+        self.mode = if back == Mode::Focus && dead {
+            Mode::Nav
+        } else {
+            back
+        };
+    }
+
+    /// Enter in the dialog: queue what was typed, or close on an empty box.
+    pub fn queue_followup(&mut self) {
+        let text = self
+            .followup
+            .as_ref()
+            .map(|f| f.text.trim().to_string())
+            .unwrap_or_default();
+        let target = self.followup_target();
+        self.close_followup();
+        if text.is_empty() {
+            return;
+        }
+        let Some(idx) = target else {
+            self.notify("that session is gone — the follow-up was dropped");
+            return;
+        };
+        let s = &mut self.sessions[idx];
+        s.followups.push_back(text);
+        let (label, n) = (s.label.clone(), s.followups.len());
+        let free = s.idle_since.is_some() && s.followup_sent.is_none() && !s.followup_held();
+        let held = s.followup_held();
+        self.notify(if n > 1 {
+            format!("{label}: {n} follow-ups queued, one each time a turn ends")
+        } else if held {
+            format!("{label} has text in its prompt — the follow-up waits until that is sent")
+        } else if free {
+            format!("{label} is free — the follow-up goes in now")
+        } else {
+            format!("{label} gets the follow-up once its turn ends")
+        });
+    }
+
+    /// Delete in the dialog: drop the queued follow-up under the cursor.
+    pub fn drop_followup(&mut self) {
+        let Some(idx) = self.followup_target() else {
+            return;
+        };
+        let Some(form) = self.followup.as_mut() else {
+            return;
+        };
+        let Some(i) = form.picked else {
+            return;
+        };
+        let queue = &mut self.sessions[idx].followups;
+        queue.remove(i);
+        form.picked = queue.len().checked_sub(1).map(|last| i.min(last));
+    }
+
+    /// Enter on a queued follow-up: back into the box, to be changed and
+    /// queued again (at the end).
+    pub fn edit_followup(&mut self) {
+        let Some(idx) = self.followup_target() else {
+            return;
+        };
+        let Some(form) = self.followup.as_ref() else {
+            return;
+        };
+        let Some(i) = form.picked else {
+            return;
+        };
+        if !form.text.trim().is_empty() {
+            self.notify("the box has text in it — queue it or clear it (ctrl+u) first");
+            return;
+        }
+        let Some(text) = self.sessions[idx].followups.remove(i) else {
+            return;
+        };
+        if let Some(form) = self.followup.as_mut() {
+            form.cursor = text.len();
+            form.text = text;
+            form.picked = None;
+        }
+    }
+
+    /// Hand each session its next follow-up once it is free: idle for a
+    /// moment, nothing of the fleet's still on its way in, and nothing typed
+    /// into its prompt box since the last Enter. One per turn: the next waits
+    /// for the turn this one starts to be over.
+    fn advance_followups(&mut self) {
+        let now = Instant::now();
+        let mut sent = Vec::new();
+        for i in 0..self.sessions.len() {
+            let status = self.entry_for(i).map(|e| e.status.clone());
+            let s = &mut self.sessions[i];
+            if status.as_deref() == Some("idle") {
+                s.idle_since.get_or_insert(now);
+            } else {
+                s.idle_since = None;
+            }
+            if let Some(at) = s.followup_sent {
+                // The turn it started is under way, or was too short to be
+                // seen at all.
+                let started = matches!(status.as_deref(), Some("busy" | "waiting"));
+                if started || at.elapsed() >= FOLLOWUP_TURN_WAIT {
+                    s.followup_sent = None;
+                }
+                continue;
+            }
+            if s.followups.is_empty() || !s.is_alive() || s.shell {
+                continue;
+            }
+            let settled = s.idle_since.is_some_and(|t| t.elapsed() >= FOLLOWUP_SETTLE);
+            if !settled || s.prompt_pending() || s.followup_held() {
+                continue;
+            }
+            let Some(text) = s.followups.pop_front() else {
+                continue;
+            };
+            s.queue_submit(&text);
+            s.followup_sent = Some(now);
+            sent.push((s.label.clone(), text, s.followups.len()));
+        }
+        for (label, text, left) in sent {
+            let first = text.lines().next().unwrap_or_default();
+            let more = match left {
+                0 => String::new(),
+                n => format!(" — {n} more queued"),
+            };
+            self.notify(format!(
+                "follow-up to {label}: {}{more}",
+                crate::ui::truncate(first, 60)
+            ));
+        }
     }
 
     /// Where a new session lands when nothing else says otherwise: next to the
@@ -3248,6 +3449,7 @@ impl App {
                 self.spent_since_refresh = true;
             }
             self.record_states();
+            self.advance_followups();
             if let Some(email) = self.accounts.poll() {
                 self.notify(format!("account saved: {email} — a switches between accounts"));
             }

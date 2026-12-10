@@ -174,6 +174,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         Mode::Reports => draw_reports(f, app),
         Mode::PushFailed => draw_push_failed(f, app),
         Mode::Accounts => draw_accounts(f, app, sidebar),
+        Mode::FollowUp => draw_followup(f, app),
         _ => {}
     }
 }
@@ -369,7 +370,12 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
         } else {
             String::new()
         };
-        let used = 4 + name.chars().count() + hotkey.chars().count();
+        // Follow-ups waiting for the turn to end, as a count after the name.
+        let next = match s.followups.len() {
+            0 => String::new(),
+            n => format!(" »{n}"),
+        };
+        let used = 4 + name.chars().count() + next.chars().count() + hotkey.chars().count();
         let pad = usize::from(sidebar_width()).saturating_sub(used + 2);
 
         let name_style = if i == app.selected {
@@ -386,6 +392,14 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
                 Span::styled(glyph, Style::default().fg(glyph_color)),
                 Span::raw(" "),
                 Span::styled(name, name_style),
+                Span::styled(
+                    next,
+                    Style::default().fg(if s.followup_held() {
+                        theme::muted()
+                    } else {
+                        theme::ask()
+                    }),
+                ),
                 Span::raw(" ".repeat(pad)),
                 Span::styled(hotkey, Style::default().fg(theme::faint())),
             ]),
@@ -1343,6 +1357,25 @@ fn draw_session(f: &mut Frame, app: &App, tile: &Tile) {
     if session.prompt_pending() {
         title.push(Span::styled(
             " understand project… ",
+            Style::default().fg(theme::ask()),
+        ));
+    }
+    // What it gets next, once the turn ends.
+    if let Some(first) = session.followups.front() {
+        let more = match session.followups.len() {
+            1 => String::new(),
+            n => format!(" +{}", n - 1),
+        };
+        let held = if session.followup_held() {
+            " (waits: text in its prompt)"
+        } else {
+            ""
+        };
+        title.push(Span::styled(
+            format!(
+                " then: {}{more}{held} ",
+                truncate(first.lines().next().unwrap_or_default(), 32)
+            ),
             Style::default().fg(theme::ask()),
         ));
     }
@@ -3022,6 +3055,19 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
             ("esc", "cancel"),
         ],
         Mode::Reports => vec![("up/dn", "scroll"), ("esc", "close")],
+        Mode::FollowUp if app.followup.as_ref().is_some_and(|f| f.picked.is_some()) => vec![
+            ("del", "drop it"),
+            ("enter", "change it"),
+            ("up/dn", "move"),
+            ("esc", "close"),
+        ],
+        Mode::FollowUp => vec![
+            ("enter", "queue"),
+            ("shift+enter", "new line"),
+            ("up", "the queue"),
+            ("ctrl+u", "clear"),
+            ("esc", "close"),
+        ],
         Mode::PushFailed => vec![
             ("enter", "Claude fixes it"),
             ("r", "push again"),
@@ -3631,6 +3677,7 @@ fn draw_help(f: &mut Frame) {
         ("a", "accounts"),
         ("c", "continue an old conversation"),
         ("u", "\"understand project\" into the prompt"),
+        ("l", "follow-up: sent when the session's turn ends"),
         ("x", "kill the session; close a finished one"),
         ("j, then a-z", "group for the session (- = none)"),
         ("k, then a-z", "BIG BROTHER over that group (* = all)"),
@@ -3805,6 +3852,140 @@ fn draw_tag(f: &mut Frame, app: &App) {
             .border_style(Style::default().fg(theme::accent())),
     );
     f.render_widget(p, area);
+}
+
+/// The follow-up dialog: the ones queued for the session on top, the box the
+/// next one is typed into under them.
+fn draw_followup(f: &mut Frame, app: &App) {
+    let (Some(form), Some(idx)) = (app.followup.as_ref(), app.followup_target()) else {
+        return;
+    };
+    let s = &app.sessions[idx];
+    let full = f.area();
+    let width = full.width.saturating_sub(8).clamp(40, 84);
+    // Inside the outer border, two columns of margin either side.
+    let text_w = usize::from(width).saturating_sub(6).max(10);
+
+    let muted = Style::default().fg(theme::muted());
+    let mut top = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            format!("  typed into {} and sent once its turn ends —", s.label),
+            Style::default().fg(theme::text()),
+        )),
+        Line::from(Span::styled(
+            "  one per turn, in order, never into text left in its prompt",
+            muted,
+        )),
+    ];
+    if s.followup_held() {
+        top.push(Line::from(Span::styled(
+            "  waiting: something was typed into its prompt after the last enter",
+            Style::default().fg(theme::busy()),
+        )));
+    }
+    top.push(Line::from(""));
+    for (i, queued) in s.followups.iter().enumerate() {
+        let picked = form.picked == Some(i);
+        let style = if picked {
+            Style::default().fg(theme::accent()).bold()
+        } else {
+            Style::default().fg(theme::text())
+        };
+        let mark = if picked { "▸" } else { " " };
+        for (row, chunk) in wrap_message(queued, text_w.saturating_sub(5))
+            .into_iter()
+            .enumerate()
+        {
+            let head = if row == 0 {
+                format!("  {mark}{:>2}. ", i + 1)
+            } else {
+                "       ".to_string()
+            };
+            top.push(Line::from(vec![
+                Span::styled(head, Style::default().fg(theme::accent())),
+                Span::styled(chunk, style),
+            ]));
+        }
+    }
+    if !s.followups.is_empty() {
+        top.push(Line::from(""));
+    }
+
+    let typing = form.picked.is_none();
+    // The field inside the box is `text_w` wide; a cursor after a full row
+    // stands on the row below it.
+    let rows = wrap_message(&form.text, text_w)
+        .len()
+        .max(msgedit::screen_pos(&form.text, form.cursor, text_w).0 + 1);
+    let box_h = rows.clamp(1, 6) as u16 + 2;
+    // The box always fits; the queue above gives way when there is no room.
+    let room = full.height.saturating_sub(box_h + 4);
+    let top_h = (top.len() as u16).min(room);
+    let area = centered(width, top_h + box_h + 2, full);
+    f.render_widget(Clear, area);
+    let outer = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme::accent()))
+        .title(Line::from(vec![
+            Span::styled(" FOLLOW-UP ", Style::default().fg(theme::accent()).bold()),
+            Span::styled(format!("{} ", s.label), Style::default().fg(theme::text())),
+        ]));
+    let inner = outer.inner(area);
+    f.render_widget(outer, area);
+    let [top_area, box_area] =
+        Layout::vertical([Constraint::Length(top_h), Constraint::Length(box_h)]).areas(inner);
+    f.render_widget(Paragraph::new(top), top_area);
+
+    let box_area = Rect {
+        x: box_area.x + 1,
+        width: box_area.width.saturating_sub(2),
+        ..box_area
+    };
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(if typing {
+            theme::accent()
+        } else {
+            theme::faint()
+        }))
+        .title(Span::styled(
+            if s.followups.is_empty() {
+                " then "
+            } else {
+                " and then "
+            },
+            muted,
+        ));
+    let field = block.inner(box_area);
+    f.render_widget(block, box_area);
+    if field.width == 0 || field.height == 0 {
+        return;
+    }
+    if form.text.is_empty() {
+        f.render_widget(
+            Paragraph::new(Span::styled(
+                "e.g. run the tests and fix what fails",
+                Style::default().fg(theme::faint()),
+            )),
+            field,
+        );
+    }
+    let (cur_row, cur_col) = msgedit::screen_pos(&form.text, form.cursor, usize::from(field.width));
+    let height = usize::from(field.height);
+    let skip = (cur_row + 1).saturating_sub(height);
+    if !form.text.is_empty() {
+        let lines: Vec<Line> = wrap_message(&form.text, usize::from(field.width))
+            .into_iter()
+            .skip(skip)
+            .map(|r| Line::from(Span::styled(r, Style::default().fg(theme::text()))))
+            .collect();
+        f.render_widget(Paragraph::new(lines), field);
+    }
+    if typing {
+        let y = field.y + (cur_row - skip) as u16;
+        f.set_cursor_position((field.x + cur_col as u16, y.min(field.bottom() - 1)));
+    }
 }
 
 fn draw_big_brother(f: &mut Frame, app: &App) {

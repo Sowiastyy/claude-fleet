@@ -236,6 +236,7 @@ transcript instead.
 | `a` | switch Claude accounts (see "Accounts"); `r` there refreshes the limits |
 | `c` | continue an old conversation (see below) |
 | `u` | understand project (see below) |
+| `l` | a follow-up: a message the session gets once its turn ends (see below) |
 | `x` | kill the selected session (with a confirmation); close a finished one |
 | `j` | put the selected session in a group (see BIG BROTHER) |
 | `k` | start a BIG BROTHER over a group or every session |
@@ -564,6 +565,48 @@ into it, so the text waits in the session and goes in when `❯` appears on
 screen (or the box border, in older versions). Should it never appear, the text
 goes anyway after 8 seconds — a heuristic that misses has no business
 swallowing a paste forever. To check it live: `--selftest understand`.
+
+## Follow-ups
+
+`l` (`Alt+L` from inside a session) queues a message for the selected session
+to get **once its turn ends**: "run the tests and fix what fails", then
+"commit and push". Nobody has to sit by the pane waiting for the moment to
+type it.
+
+```
+╭ FOLLOW-UP api ─────────────────────────────────────────────╮
+│  typed into api and sent once its turn ends —              │
+│  one per turn, in order, never into text left in its prompt│
+│                                                            │
+│   ▸ 1. run the tests and fix what fails                    │
+│      2. commit and push                                    │
+│                                                            │
+│ ╭ and then ──────────────────────────────────────────────╮ │
+│ │ update the changelog                                   │ │
+│ ╰────────────────────────────────────────────────────────╯ │
+╰────────────────────────────────────────────────────────────╯
+```
+
+`enter` queues what is typed and closes the dialog, `shift+enter` (or
+`ctrl+j`) starts a new line, `ctrl+u` clears the box. `↑` off the box's first
+line walks the queue: `del` drops the follow-up under the cursor, `enter`
+takes it back into the box to be changed (and queued again, at the end).
+
+The card shows how many wait (`»2`) and the pane border what comes next
+(`then: run the tests…`). A follow-up goes in when the registry has said
+`idle` for a moment and nothing of the fleet's is still on its way in. A
+session that is free when you queue one gets it straight away. The next one
+waits for the turn this one starts, so they arrive in order, one per turn.
+A session stopped on a question gets nothing until it is answered and the
+turn is over.
+
+Text typed into the prompt after the last Enter holds the queue back, since a
+follow-up typed after it would be sent together with it. The border then says
+`waits: text in its prompt`. Once that text is sent, the follow-ups carry on.
+
+Follow-ups stay with the session through a restart (`r`) and a move to
+another account, and go with it when it is killed. Shells take none: they
+have no turn to end.
 
 ## BIG BROTHER
 
@@ -1128,6 +1171,16 @@ inside of the pane, counting from 1); a child that did not ask stays with our
 scrollback. That notice goes through `write_passthrough` rather than the usual
 `write_input`, because the wheel is not a key press and has no business pulling
 the view back to the end.
+
+A shell running a full-screen program that did not ask for the mouse (a
+pager such as `less`, an editor) is on the alternate screen too, with no
+history behind it. There the wheel goes in as `↑`/`↓`, as xterm's alternate
+scroll does, so the program scrolls itself. Claude Code never gets that: Up is
+its prompt history.
+
+The scroll position stops at the oldest line the emulator holds, so a wheel
+spun past the top turns back down at once, and the `^12` on the border never
+promises history that is not there.
 
 The wheel over the session list moves the selection, not the terminal.
 

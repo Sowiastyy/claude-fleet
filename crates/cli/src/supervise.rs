@@ -239,6 +239,8 @@ pub struct Restore {
     pub watch: Option<String>,
     /// The account it ran as, by uuid; `None` for `~/.claude` as it is.
     pub account: Option<String>,
+    /// Follow-ups it had not been sent yet, oldest first.
+    pub followups: Vec<String>,
 }
 
 impl Restore {
@@ -249,6 +251,7 @@ impl Restore {
             group: None,
             watch: None,
             account: None,
+            followups: Vec::new(),
         }
     }
 }
@@ -265,11 +268,23 @@ pub fn write_restore(items: &[Restore]) {
         .map(|r| {
             // A session in a group, a Big Brother or one on an account of its
             // own adds three more fields: the group, the scope watched and the
-            // account, each empty when not wanted.
-            let tagged = r.group.is_some() || r.watch.is_some() || r.account.is_some();
+            // account, each empty when not wanted. Follow-ups waiting for it
+            // add a sixth, a JSON list, since they hold tabs and newlines.
+            let tagged = r.group.is_some()
+                || r.watch.is_some()
+                || r.account.is_some()
+                || !r.followups.is_empty();
+            let followups = if r.followups.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\t{}",
+                    serde_json::to_string(&r.followups).unwrap_or_default()
+                )
+            };
             match (&r.session, tagged) {
                 (id, true) => format!(
-                    "{}\t{}\t{}\t{}\t{}\n",
+                    "{}\t{}\t{}\t{}\t{}{followups}\n",
                     id.as_deref().unwrap_or_default(),
                     r.cwd.display(),
                     r.group.map(String::from).unwrap_or_default(),
@@ -312,6 +327,10 @@ pub fn take_restore() -> Vec<Restore> {
                         .first()
                         .filter(|a| !a.is_empty())
                         .map(|a| a.to_string());
+                    r.followups = rest
+                        .get(1)
+                        .and_then(|f| serde_json::from_str(f).ok())
+                        .unwrap_or_default();
                     r
                 }
                 [id, cwd, ..] => Restore::new(PathBuf::from(cwd), Some(id.to_string())),
@@ -393,12 +412,15 @@ mod tests {
         watcher.watch = Some("*".into());
         let mut elsewhere = Restore::new(dir.clone(), Some("def-456".into()));
         elsewhere.account = Some("1b2c-uuid".into());
+        let mut waiting = Restore::new(dir.clone(), Some("ghi-789".into()));
+        waiting.followups = vec!["run the tests\tand fix\nwhat fails".into(), "commit".into()];
         let items = vec![
             Restore::new(dir.clone(), Some("abc-123".into())),
             Restore::new(dir.clone(), None),
             grouped,
             watcher,
             elsewhere,
+            waiting,
         ];
         write_restore(&items);
         assert_eq!(take_restore(), items);

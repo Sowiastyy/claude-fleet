@@ -1112,6 +1112,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> Result<()> {
         Mode::Git => handle_git(app, key),
         Mode::Branch => handle_branch(app, key),
         Mode::Commit => handle_commit(app, key),
+        Mode::FollowUp => handle_followup(app, key),
         Mode::Ide => handle_ide(app, key),
         Mode::Tag => match key.code {
             KeyCode::Char(c) if c.is_ascii_alphabetic() => {
@@ -1241,6 +1242,7 @@ fn list_key(app: &mut App, c: char) -> bool {
         'a' => app.open_accounts(),
         'c' => app.open_resume_picker(),
         'u' => app.understand(app.selected),
+        'l' => app.open_followup(),
         'x' => app.close_or_kill(),
         'j' => {
             if app.selected_session().is_some() {
@@ -1403,6 +1405,76 @@ fn handle_commit(app: &mut App, key: KeyEvent) {
         KeyCode::Char('g') if ctrl => app.generate_message(),
         KeyCode::Char('o') if ctrl => app.cycle_commit_model(),
         KeyCode::Char('p') if ctrl => app.push(),
+        KeyCode::Char('u') if ctrl => {
+            text.clear();
+            *cur = 0;
+        }
+        KeyCode::Char(c) if !ctrl => msgedit::insert(text, cur, c.encode_utf8(&mut [0; 4])),
+        _ => {}
+    }
+    app.dirty.store(true, Ordering::Relaxed);
+}
+
+/// The follow-up dialog: a text box under the follow-ups already queued.
+/// Enter queues what is typed and closes; up off the box's first line walks
+/// the queue, where Delete drops one and Enter takes it back to change it.
+fn handle_followup(app: &mut App, key: KeyEvent) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let queued = app
+        .followup_target()
+        .map_or(0, |i| app.sessions[i].followups.len());
+    let Some(form) = app.followup.as_mut() else {
+        app.mode = Mode::Nav;
+        return;
+    };
+
+    if let Some(i) = form.picked {
+        match key.code {
+            KeyCode::Esc => app.close_followup(),
+            KeyCode::Up => form.picked = Some(i.saturating_sub(1)),
+            KeyCode::Down | KeyCode::Tab => {
+                form.picked = (i + 1 < queued).then_some(i + 1);
+            }
+            KeyCode::Delete | KeyCode::Backspace => app.drop_followup(),
+            KeyCode::Enter => app.edit_followup(),
+            // Typing goes back to the box, letter and all.
+            KeyCode::Char(c) if !ctrl => {
+                form.picked = None;
+                msgedit::insert(&mut form.text, &mut form.cursor, c.encode_utf8(&mut [0; 4]));
+            }
+            _ => {}
+        }
+        app.dirty.store(true, Ordering::Relaxed);
+        return;
+    }
+
+    let word = ctrl || alt;
+    let (text, cur) = (&mut form.text, &mut form.cursor);
+    match key.code {
+        KeyCode::Esc => app.close_followup(),
+        KeyCode::Enter if shift || alt || ctrl => msgedit::insert(text, cur, "\n"),
+        KeyCode::Char('j') if ctrl => msgedit::insert(text, cur, "\n"),
+        KeyCode::Enter => app.queue_followup(),
+        KeyCode::Backspace if word => msgedit::delete_word_back(text, cur),
+        KeyCode::Backspace => msgedit::backspace(text, cur),
+        KeyCode::Delete => msgedit::delete(text, cur),
+        KeyCode::Left if word => msgedit::word_left(text, cur),
+        KeyCode::Right if word => msgedit::word_right(text, cur),
+        KeyCode::Left => msgedit::left(text, cur),
+        KeyCode::Right => msgedit::right(text, cur),
+        KeyCode::Home => msgedit::home(text, cur),
+        KeyCode::End => msgedit::end(text, cur),
+        // The queue sits above the box: up off its first line goes there.
+        KeyCode::Up => {
+            if !msgedit::up(text, cur) && queued > 0 {
+                form.picked = Some(queued - 1);
+            }
+        }
+        KeyCode::Down => {
+            msgedit::down(text, cur);
+        }
         KeyCode::Char('u') if ctrl => {
             text.clear();
             *cur = 0;
@@ -1816,7 +1888,9 @@ fn handle_form(app: &mut App, key: KeyEvent) -> Result<()> {
 /// its history is inside the child and the emulator's scrollback stays empty —
 /// the alternate grid keeps none. Scrolling only works if the notch is handed
 /// over the way a real terminal hands it over. A child that never asked for the
-/// mouse still gets the old behaviour, where the scrollback is ours to move.
+/// mouse still gets the old behaviour, where the scrollback is ours to move —
+/// except a full-screen program in a shell, which has no history there and
+/// gets the arrow keys instead.
 fn handle_mouse(app: &mut App, m: MouseEvent) {
     // The editor takes what lands on it; the list and the git panel beside it
     // still work as they do everywhere else.
@@ -1936,6 +2010,8 @@ fn handle_mouse(app: &mut App, m: MouseEvent) {
             bytes.extend_from_slice(&one);
         }
         let _ = s.write_passthrough(&bytes);
+    } else if s.wheel_as_arrows() {
+        s.wheel_arrows(up, SCROLL_STEP as usize);
     } else {
         let delta = if up { SCROLL_STEP } else { -SCROLL_STEP };
         s.scroll_by(delta);
@@ -2028,6 +2104,15 @@ fn handle_paste(app: &mut App, text: &str, keep_open: bool) {
     if app.mode == Mode::Commit {
         let text = text.replace("\r\n", "\n").replace('\r', "\n");
         msgedit::insert(&mut app.commit_msg, &mut app.commit_cursor, &text);
+        app.dirty.store(true, Ordering::Relaxed);
+        return;
+    }
+    if app.mode == Mode::FollowUp {
+        if let Some(form) = app.followup.as_mut() {
+            let text = text.replace("\r\n", "\n").replace('\r', "\n");
+            form.picked = None;
+            msgedit::insert(&mut form.text, &mut form.cursor, &text);
+        }
         app.dirty.store(true, Ordering::Relaxed);
         return;
     }

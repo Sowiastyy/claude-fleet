@@ -5,6 +5,7 @@
 //! `vt100` parser whose screen the UI renders.
 
 use std::{
+    collections::VecDeque,
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
@@ -181,6 +182,19 @@ pub struct PtySession {
     enter_at: Option<Instant>,
     /// When something was last typed into it, by hand or by the fleet.
     pub typed_at: Option<Instant>,
+    /// When text last went into it: letters typed or a paste, as opposed to
+    /// keys such as the arrows or Esc, which leave the prompt box as it was.
+    pub text_at: Option<Instant>,
+    /// When Enter last went in, typed or sent by the fleet. Text after it is
+    /// still standing in the prompt box.
+    pub submitted_at: Option<Instant>,
+    /// Messages to send once it is free again, oldest first: one each time a
+    /// turn ends (see `App::advance_followups`).
+    pub followups: VecDeque<String>,
+    /// When the last follow-up was typed in, until the turn it starts shows.
+    pub followup_sent: Option<Instant>,
+    /// Since when the registry has said it is idle, without a break.
+    pub idle_since: Option<Instant>,
     /// The user said yes to trusting its folder, and the question is still
     /// being answered, a key at a time.
     trust_wanted: bool,
@@ -326,6 +340,11 @@ impl PtySession {
             prompt_submit: false,
             enter_at: None,
             typed_at: None,
+            text_at: None,
+            submitted_at: None,
+            followups: VecDeque::new(),
+            followup_sent: None,
+            idle_since: None,
             trust_wanted: false,
             trust_key_at: None,
             trust_seen: false,
@@ -348,6 +367,11 @@ impl PtySession {
             self.set_scrollback(0);
         }
         self.typed_at = Some(Instant::now());
+        if is_submit(bytes) {
+            self.submitted_at = self.typed_at;
+        } else if is_text(bytes) {
+            self.text_at = self.typed_at;
+        }
         self.queued.fetch_add(bytes.len(), Ordering::Relaxed);
         self.input_tx
             .send(bytes.to_vec())
@@ -456,6 +480,7 @@ impl PtySession {
             self.enter_at = None;
             if self.is_alive() {
                 let _ = self.write_passthrough(b"\r");
+                self.submitted_at = Some(Instant::now());
             }
         }
         if self.prompt_queue.is_none() {
@@ -570,7 +595,45 @@ impl PtySession {
         self.scrollback = lines;
         if let Ok(mut p) = self.parser.write() {
             p.screen_mut().set_scrollback(lines);
+            // The emulator stops at the oldest line it has. Counting on past
+            // it left the border promising history that was not there, and
+            // the wheel turning back down moved nothing until it had unwound
+            // every notch spent past the top.
+            self.scrollback = p.screen().scrollback();
         }
+    }
+
+    /// Whether a notch of the wheel should go in as the arrow keys: a shell
+    /// running a full-screen program (a pager such as `git log`'s, an editor)
+    /// that did not ask for the mouse. Its screen has no history to scroll,
+    /// so a terminal hands it Up and Down instead, as xterm's alternate
+    /// scroll does. Claude Code is left out: there Up is its prompt history.
+    pub fn wheel_as_arrows(&self) -> bool {
+        self.shell
+            && self
+                .parser
+                .read()
+                .is_ok_and(|p| p.screen().alternate_screen())
+    }
+
+    /// One notch for `wheel_as_arrows`: the arrow key in the encoding the
+    /// program asked for.
+    pub fn wheel_arrows(&mut self, up: bool, notches: usize) {
+        let key: &[u8] = match (up, self.application_cursor()) {
+            (true, true) => b"\x1bOA",
+            (true, false) => b"\x1b[A",
+            (false, true) => b"\x1bOB",
+            (false, false) => b"\x1b[B",
+        };
+        let _ = self.write_passthrough(&key.repeat(notches));
+    }
+
+    /// Whether a queued follow-up is held back: text went in after the last
+    /// Enter, so the prompt box may hold something of the user's that the
+    /// follow-up would be sent along with.
+    pub fn followup_held(&self) -> bool {
+        self.text_at
+            .is_some_and(|t| self.submitted_at.is_none_or(|s| t > s))
     }
 
     pub fn scroll_by(&mut self, delta: isize) {
@@ -742,6 +805,25 @@ fn spawn_writer(writer: SharedWriter, queued: Arc<AtomicUsize>) -> Sender<Vec<u8
         }
     });
     tx
+}
+
+/// Whether bytes on their way to the child put text into its input: letters,
+/// a paste, a Backspace. A key such as an arrow, Esc or a lone Enter leaves
+/// the prompt box as it was.
+fn is_text(bytes: &[u8]) -> bool {
+    if bytes.starts_with(keys::PASTE_START) {
+        return true;
+    }
+    if bytes.first() == Some(&0x1b) {
+        return false;
+    }
+    bytes.iter().any(|&b| b >= 0x20 || b == b'\t' || b == 0x08)
+}
+
+/// Whether bytes on their way to the child submit what is in its prompt box:
+/// an Enter typed, not one inside a paste or after Esc (Alt+Enter, a newline).
+fn is_submit(bytes: &[u8]) -> bool {
+    bytes.first() != Some(&0x1b) && bytes.contains(&b'\r')
 }
 
 /// Put `before`'s history behind what `p` shows now, dropping whatever
@@ -1056,6 +1138,19 @@ trust this folder\n\n Enter to confirm · Esc to cancel";
         p.screen_mut().set_scrollback(usize::MAX);
         assert_eq!(p.screen().scrollback(), 2);
         assert_eq!(p.screen().contents(), "old 1\nold 2\nold 3");
+    }
+
+    #[test]
+    fn only_text_counts_as_something_left_in_the_box() {
+        assert!(is_text(b"fix the test"));
+        assert!(is_text(b"\x7f"));
+        assert!(is_text(b"\x1b[200~pasted\x1b[201~"));
+        assert!(!is_text(b"\x1b[A"));
+        assert!(!is_text(b"\x1b"));
+        assert!(!is_text(b"\r"));
+        assert!(is_submit(b"\r"));
+        assert!(!is_submit(b"\x1b\r"));
+        assert!(!is_submit(b"\x1b[200~two\rlines\x1b[201~"));
     }
 
     #[test]
