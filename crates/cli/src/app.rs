@@ -227,8 +227,8 @@ pub struct AccountPicker {
     /// The row under the cursor: an account, or one past the last for
     /// "add account".
     pub cursor: usize,
-    /// Enter was pressed once with sessions in the middle of a turn, which
-    /// moving them over would cut off; the next Enter goes ahead.
+    /// `h` was pressed once with sessions in the middle of a turn, which
+    /// moving them over would cut off; the next `h` goes ahead.
     pub confirm: bool,
     /// `m` was pressed once on a selected session in the middle of a turn;
     /// the next `m` moves it anyway.
@@ -657,6 +657,11 @@ pub struct App {
     pub accounts: accounts::Accounts,
     /// The account dropdown, while it is open.
     pub account_picker: Option<AccountPicker>,
+    /// The account new sessions run as when it is not the one signed in
+    /// (`None`: the one signed in). Picking it leaves `~/.claude` alone, so
+    /// the sessions running from there stay on their account. Kept in
+    /// `~/.claude/fleet-new-account` for the next run.
+    pub new_as: Option<String>,
     /// Where the account row at the top of the list was drawn, for a click.
     pub account_header: ratatui::layout::Rect,
     /// Where the open dropdown drew its rows.
@@ -822,6 +827,7 @@ impl App {
                 accounts::Accounts::new()
             },
             account_picker: None,
+            new_as: if cfg!(test) { None } else { load_new_as() },
             account_header: ratatui::layout::Rect::default(),
             account_hits: Vec::new(),
             origin_stamp: supervise::origin_stamp(),
@@ -1030,10 +1036,22 @@ impl App {
         Ok(self.sessions.len() - 1)
     }
 
-    /// The account new sessions run as: the one signed in, or `~/.claude` as
-    /// it is when there is no saved account to speak of.
+    /// The account new sessions run as: the one picked in the dropdown, else
+    /// the one signed in, or `~/.claude` as it is when there is no saved
+    /// account to speak of.
     pub fn default_account(&self) -> String {
-        self.accounts.current.clone().unwrap_or_default()
+        self.new_as
+            .as_ref()
+            .filter(|u| self.accounts.list.iter().any(|a| a.uuid == **u))
+            .or(self.accounts.current.as_ref())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// New sessions run as `uuid` from here on.
+    fn set_new_as(&mut self, uuid: &str) {
+        self.new_as = (!uuid.is_empty() && !self.is_signed_in(uuid)).then(|| uuid.to_string());
+        save_new_as(self.new_as.as_deref());
     }
 
     /// Whether `uuid` is the account signed in in `~/.claude`.
@@ -1071,7 +1089,7 @@ impl App {
             .iter()
             .filter(|o| o.is_alive() && !o.shell && !o.account.is_empty())
             .any(|o| o.account != s.account);
-        if !mixed && self.is_signed_in(&s.account) {
+        if !mixed && s.account == self.default_account() {
             return None;
         }
         let email = self.account_email(&s.account)?;
@@ -1334,7 +1352,7 @@ impl App {
     /// signed in, or on `~/.claude` as it is. One started on another account
     /// on purpose stays where it was put.
     pub fn account_bound(&self) -> Vec<usize> {
-        let current = self.default_account();
+        let current = self.accounts.current.clone().unwrap_or_default();
         self.sessions
             .iter()
             .enumerate()
@@ -1363,10 +1381,60 @@ impl App {
         self.accounts.list.get(p.cursor).cloned()
     }
 
-    /// Act on the row under the dropdown's cursor: switch to that account —
-    /// carrying the sessions on the old one over with their conversations
-    /// when `carry` — or start adding one.
-    pub fn choose_account(&mut self, carry: bool) {
+    /// Enter in the dropdown: new sessions run as the account under the
+    /// cursor from now on, or the row to add one is acted on.
+    ///
+    /// Nothing running is touched, and neither is `~/.claude`. A running
+    /// `claude` reads its tokens from its config dir again when they change
+    /// there, so signing `~/.claude` in as someone else would carry every
+    /// session started from it along, and Claude Code then stops each one to
+    /// ask which account its conversation belongs to. A session on another
+    /// account runs from that account's own home instead (`spawn_as`).
+    pub fn use_for_new_sessions(&mut self) {
+        let Some(account) = self.picked_account() else {
+            self.add_account();
+            return;
+        };
+        self.close_accounts();
+        if self.default_account() == account.uuid {
+            self.notify(format!("new sessions already run as {}", account.email));
+            return;
+        }
+        if !self.is_signed_in(&account.uuid)
+            && let Err(e) = self.accounts.config_dir_for(&account.uuid)
+        {
+            self.notify(format!("could not use {}: {e:#}", account.email));
+            return;
+        }
+        self.set_new_as(&account.uuid);
+        let staying = self
+            .sessions
+            .iter()
+            .filter(|s| s.is_alive() && !s.shell && s.account != account.uuid)
+            .count();
+        let tail = if account.needs_login {
+            " — its login ran out, /login in a session"
+        } else {
+            ""
+        };
+        self.notify(if staying > 0 {
+            format!(
+                "new sessions run as {}; {staying} running stay on their account{tail}",
+                account.email
+            )
+        } else {
+            format!("new sessions run as {}{tail}", account.email)
+        });
+    }
+
+    /// `h` in the dropdown: sign `~/.claude` in as the account under the
+    /// cursor and start the sessions on the old one again as it, with their
+    /// conversations. Asks again first when one of them is mid-turn.
+    ///
+    /// Claude Code asks in each of them, at the next message, whether its
+    /// conversation may go on as the new account, unless it was told not to
+    /// ask again.
+    pub fn hotswap(&mut self) {
         let Some(p) = self.account_picker.as_ref() else {
             return;
         };
@@ -1381,7 +1449,7 @@ impl App {
             return;
         }
         let bound = self.account_bound();
-        if carry && self.busy_among(&bound) > 0 && !confirmed {
+        if self.busy_among(&bound) > 0 && !confirmed {
             if let Some(p) = self.account_picker.as_mut() {
                 p.confirm = true;
                 p.forget = false;
@@ -1400,11 +1468,9 @@ impl App {
             }
         };
         self.close_accounts();
-        let moved = if carry {
-            self.move_sessions(&bound, &account.uuid)
-        } else {
-            0
-        };
+        // New sessions follow the sign-in again.
+        self.set_new_as(&account.uuid);
+        let moved = self.move_sessions(&bound, &account.uuid);
         // The footer was showing the old account's limits; it goes blank until
         // the new account's are fetched, which is now.
         self.usage.refresh();
@@ -1415,15 +1481,10 @@ impl App {
             ""
         };
         let plural = |n: usize| if n == 1 { "" } else { "s" };
-        let left = bound.len();
-        self.notify(if carry && moved > 0 {
+        self.notify(if moved > 0 {
             format!(
-                "signed in as {email}, {moved} session{} moved over, conversations kept{tail}",
+                "signed in as {email}, {moved} session{} moved over — each asks once to go on as it{tail}",
                 plural(moved)
-            )
-        } else if !carry && left > 0 {
-            format!(
-                "signed in as {email} for new sessions; {left} running keep their account{tail}"
             )
         } else {
             format!("signed in as {email}{tail}")
@@ -1591,6 +1652,9 @@ impl App {
         p.forget = false;
         match self.accounts.forget(&account.uuid) {
             Ok(()) => {
+                if self.new_as.as_deref() == Some(account.uuid.as_str()) {
+                    self.set_new_as("");
+                }
                 self.move_account_cursor(0);
                 self.notify(format!("forgot {}", account.email));
             }
@@ -3468,6 +3532,28 @@ impl App {
             self.dirty.store(true, Ordering::Relaxed);
         }
     }
+}
+
+/// Where the account new sessions run as is kept between runs.
+fn new_as_path() -> Option<PathBuf> {
+    Some(dirs::home_dir()?.join(".claude").join("fleet-new-account"))
+}
+
+fn load_new_as() -> Option<String> {
+    let s = std::fs::read_to_string(new_as_path()?).ok()?;
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+fn save_new_as(uuid: Option<&str>) {
+    if cfg!(test) {
+        return;
+    }
+    let Some(path) = new_as_path() else { return };
+    let _ = match uuid {
+        Some(u) => std::fs::write(&path, u),
+        None => std::fs::remove_file(&path).or(Ok(())),
+    };
 }
 
 /// Re-read the registry on a thread of its own for as long as the app is

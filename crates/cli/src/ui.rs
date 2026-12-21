@@ -650,7 +650,8 @@ fn draw_sidebar(f: &mut Frame, app: &App, area: Rect) {
 /// hangs from.
 fn account_header_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let open = app.mode == Mode::Accounts;
-    let current = app.accounts.current_account();
+    let default = app.default_account();
+    let current = app.accounts.list.iter().find(|a| a.uuid == default);
     let (glyph, glyph_color, name) = match (current, app.accounts.current.as_ref()) {
         (Some(a), _) if a.needs_login => ("!", theme::dead(), a.email.clone()),
         (Some(a), _) => ("\u{25cf}", theme::idle(), a.email.clone()),
@@ -775,13 +776,15 @@ fn draw_accounts(f: &mut Frame, app: &mut App, sidebar: Rect) {
     // The column it belongs to, unless that was squeezed too narrow to read.
     let width = sidebar.width.max(36).min(screen.width);
     let inner = usize::from(width.saturating_sub(2));
-    let current = app.accounts.current.clone();
+    // The one marked is the account new sessions run as, which need not be
+    // the one `~/.claude` is signed in as.
+    let current = app.default_account();
 
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut hits: Vec<(usize, u16, AccountHit)> = Vec::new();
     for (i, a) in app.accounts.list.iter().enumerate() {
         let selected = picker.cursor == i;
-        let is_current = current.as_deref() == Some(a.uuid.as_str());
+        let is_current = current == a.uuid;
         let row = if selected {
             Style::default().bg(theme::surface())
         } else {
@@ -848,9 +851,12 @@ fn draw_accounts(f: &mut Frame, app: &mut App, sidebar: Rect) {
             Span::raw(" "),
         ]);
         lines.push(fill(head, inner, row));
-        // The account in use has its numbers live in the footer; the saved
-        // copy stands in while the footer waits for a fresh fetch.
-        let live = is_current.then(|| app.usage.current.clone()).flatten();
+        // The account signed in has its numbers fetched live; the saved copy
+        // stands in for the others, and while a fetch is on its way.
+        let live = app
+            .is_signed_in(&a.uuid)
+            .then(|| app.usage.current.clone())
+            .flatten();
         let usage = live.as_ref().or(a.usage.as_ref());
         lines.push(fill(
             account_usage_line(usage, a.needs_login, inner),
@@ -919,29 +925,29 @@ fn draw_accounts(f: &mut Frame, app: &mut App, sidebar: Rect) {
     } else if picker.confirm {
         let busy = app.account_bound_busy();
         lines.push(Line::from(Span::styled(
-            format!(" {busy} mid-turn \u{2014} enter again cuts in"),
+            format!(" {busy} mid-turn \u{2014} h again cuts in"),
             Style::default().fg(theme::busy()).bold(),
         )));
         lines.push(Line::from(Span::styled(
-            " s switches and leaves them be",
+            " enter leaves them be",
             Style::default().fg(theme::muted()),
         )));
     } else if bound > 0 {
         lines.push(Line::from(Span::styled(
-            format!(" hotswap resumes {bound} session{}", plural(bound)),
+            " enter keeps running ones as is;",
             Style::default().fg(theme::faint()),
         )));
         lines.push(Line::from(Span::styled(
-            " as the new account, in place",
+            format!(" h moves {bound} session{} there", plural(bound)),
             Style::default().fg(theme::faint()),
         )));
     }
     lines.push(Line::from(vec![
         Span::raw(" "),
         key("enter"),
-        say(" hotswap  ".into()),
-        key("s"),
-        say(" leave sessions".into()),
+        say(" new sessions  ".into()),
+        key("h"),
+        say(" hotswap".into()),
     ]));
     lines.push(Line::from(vec![
         Span::raw(" "),
@@ -1008,7 +1014,20 @@ fn draw_accounts(f: &mut Frame, app: &mut App, sidebar: Rect) {
 /// Nothing is drawn when Claude Code has never cached them. An empty footer
 /// beats dashes standing in for numbers nobody has.
 fn usage_lines(app: &App, width: usize) -> Vec<Line<'static>> {
-    let Some(u) = app.usage.current.as_ref() else {
+    // The account new sessions spend. The one signed in is fetched live;
+    // another shows what its own sessions last saw.
+    let default = app.default_account();
+    let live = default.is_empty() || app.is_signed_in(&default);
+    let u = if live {
+        app.usage.current.as_ref()
+    } else {
+        app.accounts
+            .list
+            .iter()
+            .find(|a| a.uuid == default)
+            .and_then(|a| a.usage.as_ref())
+    };
+    let Some(u) = u else {
         return Vec::new();
     };
     if u.session.is_none() && u.weekly.is_none() {
@@ -1018,7 +1037,7 @@ fn usage_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     // Claude Code refreshes that cache; fleet only reads it — but it does ask
     // for a refresh when the numbers go stale, and that ask is worth showing:
     // the age stops moving for a moment and then jumps.
-    let stale = if app.usage_refreshing() {
+    let stale = if live && app.usage_refreshing() {
         Some("refreshing ".to_string())
     } else {
         (u.fetched_ago > USAGE_STALE).then(|| format!("{} ago ", fmt_uptime(u.fetched_ago)))

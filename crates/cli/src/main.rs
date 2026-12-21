@@ -1281,16 +1281,17 @@ fn handle_nav(app: &mut App, key: KeyEvent) {
     }
 }
 
-/// The account dropdown. Enter hotswaps — the running sessions come back as
-/// the new account with their conversations — and `s` switches only what
-/// starts from now on.
+/// The account dropdown. Enter (or `s`) picks the account new sessions run
+/// as and leaves the running ones where they are; `h` hotswaps — the sessions
+/// on the account signed in come back as the new one with their
+/// conversations.
 fn handle_accounts(app: &mut App, key: KeyEvent) {
     match key.code {
         KeyCode::Esc => app.close_accounts(),
         KeyCode::Up => app.move_account_cursor(-1),
         KeyCode::Down => app.move_account_cursor(1),
-        KeyCode::Enter => app.choose_account(true),
-        KeyCode::Char('s') => app.choose_account(false),
+        KeyCode::Enter | KeyCode::Char('s') => app.use_for_new_sessions(),
+        KeyCode::Char('h') => app.hotswap(),
         KeyCode::Char('m') => app.move_selected_to_account(),
         KeyCode::Char('o') => {
             if let Err(e) = app.open_session_as_account() {
@@ -1579,7 +1580,7 @@ fn handle_click(app: &mut App, m: MouseEvent) {
                     }
                     p.cursor = i;
                 }
-                app.choose_account(true);
+                app.use_for_new_sessions();
             }
             Some(app::AccountHit::Add) => app.add_account(),
             None => app.close_accounts(),

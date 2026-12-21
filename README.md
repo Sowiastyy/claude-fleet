@@ -1068,7 +1068,7 @@ is easy to spot:
 │   5h ░░░░░░░  0%  7d ████▍░░ 64% │
 │   + add account           /login │
 │──────────────────────────────────│
-│ enter hotswap  s leave sessions  │
+│ enter new sessions  h hotswap    │
 │ o new session as it  m move sel… │
 │ n add  d forget  esc close       │
 ╰──────────────────────────────────╯
@@ -1076,8 +1076,8 @@ is easy to spot:
 
 | key | does |
 |---|---|
-| `enter` | **hotswap**: sign in as that account and start the sessions on the old one again as it, each in its own slot with its name, group and conversation (`--resume`); sessions put on another account on purpose stay there |
-| `s` | sign in as it for new sessions only; the running ones go on as the account they run as |
+| `enter` | new sessions run as that account from now on (`s` or a click on it does the same); the running ones go on as the account they run as, and `~/.claude` stays signed in as it was |
+| `h` | **hotswap**: sign in as that account and start the sessions on the one signed in again as it, each in its own slot with its name, group and conversation (`--resume`); sessions put on another account on purpose stay there. Claude Code asks in each, at its next message, whether the conversation may go on as the new account |
 | `o` | a new session as that account, next to the ones on other accounts |
 | `m` | move the selected session to that account, with its conversation (asks again when it is mid-turn) |
 | `n` | add an account: a new session opens with `/login` typed in |
@@ -1086,25 +1086,33 @@ is easy to spot:
 | `esc` | close |
 
 A `0%` with its label lit means that window has reset since the numbers were
-read. Enter with sessions in the middle of a turn asks again first, since
+read. `h` with sessions in the middle of a turn asks again first, since
 moving them cuts the turn off.
 
 ### Several accounts at once
 
 Every session runs as an account of its own, so two sessions side by side can
 spend two different accounts' limits. The new-session dialog has an `as:`
-line, the account signed in to start with: `ctrl+a` moves it on to the next
-saved account, with that account's `5h`/`7d` numbers beside it. `o` in the
-dropdown does the same in one key, in the selected session's directory.
+line, the account picked with enter to start with: `ctrl+a` moves it on to
+the next saved account, with that account's `5h`/`7d` numbers beside it. `o`
+in the dropdown does the same in one key, in the selected session's directory.
+
+Enter only changes where new sessions start. `~/.claude` is left signed in as
+it was, and a new session on any other account runs from that account's own
+home (see below). Signing `~/.claude` in as someone else would take the
+sessions running from it along: a running `claude` picks up new tokens in its
+config dir, and Claude Code then stops each one to ask which account its
+conversation belongs to. The pick is kept in `~/.claude/fleet-new-account`
+for the next run.
 
 Once the fleet runs on more than one account, each card and pane border says
 which, as `@name` (the part of the email before the `@`), one colour per
-account. A session on the account signed in shows nothing while it is the
-only account in play.
+account. A session on the account new sessions run as shows nothing while it
+is the only account in play.
 
 A restart brings each session back on the account it ran as. One whose
-account was forgotten or has to log in again comes back as the account signed
-in.
+account was forgotten or has to log in again comes back as the account new
+sessions run as.
 
 **How it works.** What Claude Code is signed in as lives in two places: the
 OAuth tokens (`claudeAiOauth` in `~/.claude/.credentials.json`, or the login
@@ -1124,12 +1132,17 @@ settled. New tokens that turn up under the old account, nowhere near its
 expiry, wait up to 20 s for the new account to be written, so a login halfway
 through is never filed under the account it is replacing.
 
-The limits footer only shows numbers cached for the account signed in. Right
-after a switch it is blank until the refresh the switch asks for comes back.
+The limits footer shows the account new sessions run as: fetched live for the
+account signed in, and for another one what its own sessions last saw. Right
+after a hotswap it is blank until the refresh the switch asks for comes back.
 
-A running `claude` reads its tokens once, at start, which is why a hotswap
-restarts the sessions instead of telling them. Sessions started outside fleet
-can't be restarted that way and stay on the account they started with.
+A conversation belongs to the account it was started on. Claude Code asks
+before it sends one's history as another account (the history includes the
+files Claude read, and the other account's organisation may be able to read
+it), which a hotswap and `m` run into: they start the session again with
+`--resume` as the new account, so it asks at its next message. "Continue, and
+don't ask again" there stops that for the account. Sessions started outside
+fleet are not restarted.
 
 A session on the account signed in runs from `~/.claude`, as always. One on
 any other account runs with `CLAUDE_CONFIG_DIR` set to that account's own
@@ -1145,7 +1158,9 @@ a session in its home goes on as before. The home's `.claude.json` is made
 again from `~/.claude.json` at every start, though: what a session there
 changes in it (a theme, an MCP server added from inside it) does not last.
 That is why only sessions on another account go there. `/login` from `n` runs
-in `~/.claude` itself, since that is where a new account is noticed.
+in `~/.claude` itself, since that is where a new account is noticed; like a
+hotswap, it signs `~/.claude` in as that account under the sessions running
+from it.
 
 The profiles hold live tokens, with the same protection as Claude Code's own
 credentials file: owner-only on macOS and Linux, your user profile on Windows.
